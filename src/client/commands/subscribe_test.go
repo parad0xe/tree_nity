@@ -798,6 +798,24 @@ func TestSubscribeExecuteReturnsDisconnectError(t *testing.T) {
 	}
 }
 
+func TestSubscribeExecutePrefersDisconnectCodeOverTopicCode(t *testing.T) {
+	cmd := &subscribeCommand{topic: "orders", subscriber: "client0"}
+	env, server, _ := newSubscribeEnv(t, newSubscriptionReply(t))
+	env.SendTimeout = shortSendTimeout
+
+	result := startExecute(cmd, env)
+	recvTestData(t, server)
+	fillTestQueue(t, server.IPCPath())
+	rejection := protocol.NewErrorReplyPayload(protocol.TopicNotFound, "topic not found")
+	sendTestReplies(t, env, newServerData(t, protocol.ErrorReply, rejection))
+
+	code, err := waitExecute(t, result)
+
+	if code != exitcode.IPC || !errors.Is(err, errRequestRejected) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Execute() after a topic rejection with a full server queue at disconnection = %d, %v, want %d, %v and %v", code, err, exitcode.IPC, errRequestRejected, context.DeadlineExceeded)
+	}
+}
+
 func TestSubscribeExecuteStopsWhenContextDeadlineExpires(t *testing.T) {
 	const deadline = 200 * time.Millisecond
 	cmd := &subscribeCommand{topic: "orders", subscriber: "client0"}
