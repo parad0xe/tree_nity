@@ -2,6 +2,7 @@ package commands
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 
 	"tree_nity/src/exitcode"
 	"tree_nity/src/ipc"
+	"tree_nity/src/ipc/mqueue"
 	"tree_nity/src/ipc/protocol"
 	"tree_nity/src/lifecycle"
 )
@@ -55,6 +57,9 @@ func (env *Env) send(ctx context.Context, data protocol.Data) (int, error) {
 	defer sendCancel()
 
 	if err := env.Outbound.Send(sendCtx, data); err != nil {
+		if errors.Is(err, ipc.ErrInvalidData) || errors.Is(err, mqueue.ErrFrameTooLarge) {
+			return exitcode.General, fmt.Errorf("send: %w", err)
+		}
 		return exitcode.IPC, fmt.Errorf("send: %w", err)
 	}
 
