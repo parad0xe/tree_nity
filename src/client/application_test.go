@@ -104,10 +104,11 @@ func newTestQueue(t *testing.T, ipcPath string) *mqueue.Receiver {
 // testConfig returns an appConfig that connects to serverIPCPath.
 func testConfig(serverIPCPath string) appConfig {
 	return appConfig{
-		serverIPCPath: serverIPCPath,
-		encoder:       protocol.Encode,
-		decoder:       protocol.Decode,
-		gracePeriod:   testTimeout,
+		serverIPCPath:   serverIPCPath,
+		encoder:         protocol.Encode,
+		decoder:         protocol.Decode,
+		gracePeriod:     testTimeout,
+		inboundCapacity: defaultInboundCapacity,
 	}
 }
 

@@ -27,6 +27,9 @@ const defaultCancelTimeout = 1 * time.Second
 // defaultHeartbeatInterval is the time between two heartbeats of a subscriber.
 const defaultHeartbeatInterval = 5 * time.Second
 
+// defaultInboundCapacity is the number of frames the client queue holds.
+const defaultInboundCapacity = 4
+
 // commandParsers maps each command name to the function that parses its arguments.
 var commandParsers = map[string]func(args []string) (commands.Command, error){
 	"produce":   commands.ParseProduce,
@@ -60,6 +63,7 @@ func run(ctx context.Context) (code int) {
 		gracePeriod:       defaultGracePeriod,
 		cancelTimeout:     defaultCancelTimeout,
 		heartbeatInterval: defaultHeartbeatInterval,
+		inboundCapacity:   defaultInboundCapacity,
 	})
 	if err != nil {
 		logError("client:", err)
