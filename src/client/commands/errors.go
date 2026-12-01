@@ -9,6 +9,8 @@ var (
 	errInvalidOption = errors.New("invalid option")
 	// errTooManyArguments reports more arguments than the command accepts.
 	errTooManyArguments = errors.New("too many arguments")
+	// errPrefixTooLong reports a prefix longer than any message key.
+	errPrefixTooLong = errors.New("prefix too long")
 	// errUnexpectedEmitter reports a reply that the server did not send.
 	errUnexpectedEmitter = errors.New("unexpected emitter")
 	// errUnexpectedOpcode reports a reply with another opcode than the request expects.
