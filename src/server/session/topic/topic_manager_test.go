@@ -1032,48 +1032,46 @@ func TestManagerNewSubscriptionConfirmsAttachment(t *testing.T) {
 
 // TestManagerNewSubscriptionWaitsForConfirmation checks workers during reply transmission.
 func TestManagerNewSubscriptionWaitsForConfirmation(t *testing.T) {
-	manager := NewManager()
-	target, lifetime, _ := subscriptionTarget(t, manager, "events")
-	inbound := newTopicManagerInbox(t)
-	ctx := topicManagerContext(t)
-	var connection *consumer.Connection
-	var checked sync.Once
-	replyCtx := subscriptionReplyContext{
-		Context: ctx,
-		onCheck: func() {
-			target.mu.Lock()
-			stored, exists := target.consumerMap.Get("consumer-1")
-			if exists && stored != nil {
-				connection = stored.connection
-			}
-			target.mu.Unlock()
-			if connection == nil {
-				return
-			}
-			checked.Do(func() {
-				select {
-				case connection.HeartbeatChan <- struct{}{}:
-					t.Error("consumer-1 heartbeat before confirmation was consumed, want pending")
-				default:
+	synctest.Test(t, func(t *testing.T) {
+		manager := NewManager()
+		target, lifetime, _ := subscriptionTarget(t, manager, "events")
+		inbound := newTopicManagerInbox(t)
+		ctx := topicManagerContext(t)
+		var connection *consumer.Connection
+		var checked sync.Once
+		replyCtx := subscriptionReplyContext{
+			Context: ctx,
+			onCheck: func() {
+				target.mu.Lock()
+				stored, exists := target.consumerMap.Get("consumer-1")
+				if exists && stored != nil {
+					connection = stored.connection
 				}
-			})
-		},
-	}
-	payload := *protocol.NewTopicSubscriptionPayload("consumer-1", "events", "user/", nil)
-	if err := manager.NewSubscription(replyCtx, lifetime, lifecycle.GracefulShutdown{}, *protocol.NewClientMetadata(inbound.IPCPath()), payload); err != nil {
-		t.Errorf("NewSubscription(consumer-1, events) error = %v, want nil", err)
-		return
-	}
-	receiveTopicManagerReply(t, ctx, inbound, protocol.TopicSubscriptionReply)
-	if connection == nil {
-		t.Error("consumer-1 attachment before confirmation = nil, want a registered connection")
-		return
-	}
-	select {
-	case connection.HeartbeatChan <- struct{}{}:
-	case <-ctx.Done():
-		t.Errorf("consumer-1 heartbeat after confirmation error = %v, want consumed before deadline", ctx.Err())
-	}
+				if connection != nil {
+					checked.Do(func() {
+						if got := stored.liveness.deadline; !got.IsZero() {
+							t.Errorf("deadline for consumer-1 before confirmation = %v, want zero", got)
+						}
+					})
+				}
+				target.mu.Unlock()
+			},
+		}
+		payload := *protocol.NewTopicSubscriptionPayload("consumer-1", "events", "user/", nil)
+		if err := manager.NewSubscription(replyCtx, lifetime, lifecycle.GracefulShutdown{}, *protocol.NewClientMetadata(inbound.IPCPath()), payload); err != nil {
+			t.Errorf("NewSubscription(consumer-1, events) error = %v, want nil", err)
+			return
+		}
+		receiveTopicManagerReply(t, ctx, inbound, protocol.TopicSubscriptionReply)
+		if connection == nil {
+			t.Error("consumer-1 attachment before confirmation = nil, want a registered connection")
+			return
+		}
+		synctest.Wait()
+		if got, want := subscriptionDeadline(t, target, "consumer-1"), time.Now().Add(consumerTimeout); !got.Equal(want) {
+			t.Errorf("deadline for consumer-1 after confirmation = %v, want %v", got, want)
+		}
+	})
 }
 
 // TestManagerNewSubscriptionReconnects checks saved offsets and changed subscriptions.
@@ -2812,8 +2810,8 @@ func TestManagerShutdownRejectsNewOperations(t *testing.T) {
 	}
 }
 
-// TestHeartbeatChannelRenewsDeadline checks the worker's use of the shared renewal method.
-func TestHeartbeatChannelRenewsDeadline(t *testing.T) {
+// TestRenewConsumerDeadlineWakesHeartbeatWorker checks renewal and expiration.
+func TestRenewConsumerDeadlineWakesHeartbeatWorker(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		manager := NewManager()
 		target, lifetime, _ := subscriptionTarget(t, manager, "events")
@@ -2822,14 +2820,12 @@ func TestHeartbeatChannelRenewsDeadline(t *testing.T) {
 		synctest.Wait()
 		connection := subscribedConnection(t, target, "subscriber")
 		<-time.After(20 * time.Second)
-		select {
-		case connection.HeartbeatChan <- struct{}{}:
-		case <-time.After(time.Second):
-			t.Fatal("HeartbeatChan(subscriber) at 20s was not consumed within 1s, want heartbeat accepted")
+		if err := manager.RenewConsumerDeadline(lifetime, "subscriber", inbound.IPCPath()); err != nil {
+			t.Fatalf("RenewConsumerDeadline(subscriber) at 20s error = %v, want nil", err)
 		}
 		synctest.Wait()
 		if got, want := subscriptionDeadline(t, target, "subscriber"), time.Now().Add(consumerTimeout); !got.Equal(want) {
-			t.Errorf("deadline after heartbeat channel notification = %v, want %v", got, want)
+			t.Errorf("deadline after RenewConsumerDeadline(subscriber) = %v, want %v", got, want)
 		}
 		<-time.After(11 * time.Second)
 		synctest.Wait()

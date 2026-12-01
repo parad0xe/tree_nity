@@ -17,8 +17,6 @@ type Connection struct {
 	MessageChan chan []uint32
 	// AcknowledgedChan carries acknowledged offsets.
 	AcknowledgedChan chan uint32
-	// HeartbeatChan carries received heartbeats.
-	HeartbeatChan chan struct{}
 
 	mu        sync.RWMutex
 	outbound  *ipc.Outbound
@@ -44,7 +42,6 @@ func newConnection(ctx context.Context, ipcPath string) (*Connection, error) {
 	return &Connection{
 		MessageChan:      make(chan []uint32, 1),
 		AcknowledgedChan: make(chan uint32, 1),
-		HeartbeatChan:    make(chan struct{}),
 		outbound:         outbound,
 		done:             connectionCtx.Done(),
 		cancel:           cancel,

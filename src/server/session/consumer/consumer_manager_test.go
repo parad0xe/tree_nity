@@ -1650,7 +1650,7 @@ func TestManagerReconnect(t *testing.T) {
 		t.Errorf("Done() after reconnecting consumer %q is closed, want open", original.id)
 	default:
 	}
-	if second == first || second.outbound == first.outbound || second.MessageChan == first.MessageChan || second.AcknowledgedChan == first.AcknowledgedChan || second.HeartbeatChan == first.HeartbeatChan {
+	if second == first || second.outbound == first.outbound || second.MessageChan == first.MessageChan || second.AcknowledgedChan == first.AcknowledgedChan {
 		t.Errorf("ConnectConsumer() for consumer %q after DisconnectConsumer() reused resources from %p in %p, want fresh connection resources", original.id, first, second)
 	}
 	if c.Info != original {
