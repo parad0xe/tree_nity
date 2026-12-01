@@ -21,6 +21,8 @@ import (
 const (
 	// gracePeriod is the longest the server keeps running after SIGINT or SIGTERM.
 	gracePeriod = 5 * time.Second
+	// shutdownCleanupReserve leaves time to join IPC operations and workers.
+	shutdownCleanupReserve = 500 * time.Millisecond
 	// shutdownPollInterval is how often listen checks for a shutdown request.
 	shutdownPollInterval = 200 * time.Millisecond
 	// replyTimeout bounds request handling and cleanup; replies never wait for queue space.
@@ -59,7 +61,7 @@ func (app *application) run(ctx context.Context, shutdown lifecycle.GracefulShut
 
 	done := make(chan lifecycle.ExitResult, 1)
 
-	// A shutdown request leaves runCtx active during the grace period.
+	// A shutdown request leaves runCtx active while waiting for pending ACKs.
 	runCtx, runCancel := context.WithCancel(ctx)
 	defer func() {
 		runCancel()
@@ -85,7 +87,7 @@ func (app *application) run(ctx context.Context, shutdown lifecycle.GracefulShut
 	select {
 	case res := <-done:
 		return res.Code(), res.Err()
-	case <-time.After(gracePeriod):
+	case <-time.After(gracePeriod - shutdownCleanupReserve):
 	}
 
 	// The inbound must not be dropped while Recv is running.

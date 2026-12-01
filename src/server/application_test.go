@@ -1968,6 +1968,8 @@ func TestRunShutdownWaitsForACKOrDeadline(t *testing.T) {
 			receiveServerReply(t, inbound, protocol.TopicSubscriptionReply)
 			receiveServerReply(t, inbound, protocol.MessageDelivery)
 			started := time.Now()
+			deadline := time.NewTimer(gracePeriod)
+			defer deadline.Stop()
 			close(requested)
 			receiveServerReply(t, inbound, protocol.ServerShutdown)
 			if app.readyToFinish() {
@@ -1989,15 +1991,15 @@ func TestRunShutdownWaitsForACKOrDeadline(t *testing.T) {
 				select {
 				case c.result = <-c.done:
 					c.returned = true
-				case <-time.After(gracePeriod + 2*shutdownPollInterval):
-					t.Fatalf("run() with an unacknowledged delivery did not stop within %v", gracePeriod+2*shutdownPollInterval)
+				case <-deadline.C:
+					t.Fatalf("run() with an unacknowledged delivery did not stop within %v", gracePeriod)
 				}
 			}
 			elapsed := time.Since(started)
-			if ack && elapsed >= gracePeriod {
-				t.Errorf("shutdown after ACK took %v, want less than %v", elapsed, gracePeriod)
-			} else if !ack && elapsed < gracePeriod {
-				t.Errorf("forced shutdown without ACK took %v, want at least %v", elapsed, gracePeriod)
+			if elapsed >= gracePeriod {
+				t.Errorf("shutdown with ack=%t took %v, want less than %v", ack, elapsed, gracePeriod)
+			} else if !ack && elapsed < gracePeriod-shutdownCleanupReserve {
+				t.Errorf("forced shutdown without ACK took %v, want at least %v", elapsed, gracePeriod-shutdownCleanupReserve)
 			}
 			if c.result.Code() != exitcode.Success || c.result.Err() != nil {
 				t.Errorf("run() with ack=%t = %d, %v, want %d and nil", ack, c.result.Code(), c.result.Err(), exitcode.Success)
