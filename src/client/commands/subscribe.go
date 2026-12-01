@@ -66,6 +66,9 @@ func ParseSubscribe(args []string) (Command, error) {
 	if fs.NArg() > 0 {
 		return nil, fmt.Errorf("subscribe: %w: %s", errTooManyArguments, fs.Arg(0))
 	}
+	if len(cmd.prefix) > protocol.MessageSize {
+		return nil, fmt.Errorf("subscribe: %w: %d bytes, maximum %d", errPrefixTooLong, len(cmd.prefix), protocol.MessageSize)
+	}
 
 	return cmd, nil
 }

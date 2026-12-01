@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -166,6 +167,16 @@ func TestParseSubscribeReadsPrefixOption(t *testing.T) {
 	}
 }
 
+func TestParseSubscribeAcceptsMaximumPrefix(t *testing.T) {
+	args := []string{"orders", "client0", "--prefix", strings.Repeat("a", protocol.MessageSize)}
+
+	cmd := parseSubscribeCommand(t, args)
+
+	if len(cmd.prefix) != protocol.MessageSize {
+		t.Errorf("ParseSubscribe() with a prefix of %d bytes prefix length = %d, want %d", protocol.MessageSize, len(cmd.prefix), protocol.MessageSize)
+	}
+}
+
 func TestParseSubscribeReadsRawOption(t *testing.T) {
 	args := []string{"orders", "client0", "--raw"}
 
@@ -253,6 +264,14 @@ func TestParseSubscribeRejectsOffsetAboveMaximum(t *testing.T) {
 
 	if _, err := ParseSubscribe(args); !errors.Is(err, errInvalidOption) {
 		t.Errorf("ParseSubscribe(%q) error = %v, want %v", args, err, errInvalidOption)
+	}
+}
+
+func TestParseSubscribeRejectsTooLongPrefix(t *testing.T) {
+	args := []string{"orders", "client0", "--prefix", strings.Repeat("a", protocol.MessageSize+1)}
+
+	if _, err := ParseSubscribe(args); !errors.Is(err, errPrefixTooLong) {
+		t.Errorf("ParseSubscribe() with a prefix of %d bytes error = %v, want %v", protocol.MessageSize+1, err, errPrefixTooLong)
 	}
 }
 
