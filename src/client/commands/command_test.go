@@ -27,6 +27,8 @@ const (
 	shortRecvTimeout = 20 * time.Millisecond
 	// shortHeartbeatInterval is a heartbeat interval short enough to wait for in a test.
 	shortHeartbeatInterval = 50 * time.Millisecond
+	// oversizedPrefixSize is a prefix length whose request exceeds the frame size of a queue.
+	oversizedPrefixSize = 4096
 )
 
 // errTestWrite is the error that failingWriter returns.
@@ -282,6 +284,30 @@ func TestSendReturnsIPCCodeWhenQueueStaysFull(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed < shortSendTimeout/2 {
 		t.Errorf("send(%d) to a full queue returned after %v, want at least %v", data.Opcode(), elapsed, shortSendTimeout/2)
+	}
+}
+
+func TestSendReturnsGeneralCodeForInvalidData(t *testing.T) {
+	server := newTestInbound(t, testIPCPath(t, "server"))
+	env := Env{Outbound: newTestOutbound(t, server.IPCPath()), SendTimeout: testTimeout}
+
+	code, err := env.send(context.Background(), protocol.Data{})
+
+	if code != exitcode.General || !errors.Is(err, ipc.ErrInvalidData) {
+		t.Errorf("send() of empty data = %d, %v, want %d, %v", code, err, exitcode.General, ipc.ErrInvalidData)
+	}
+}
+
+func TestSendReturnsGeneralCodeForFrameTooLarge(t *testing.T) {
+	server := newTestInbound(t, testIPCPath(t, "server"))
+	env := Env{Outbound: newTestOutbound(t, server.IPCPath()), SendTimeout: testTimeout}
+	payload := protocol.NewTopicSubscriptionPayload("client0", "orders", strings.Repeat("a", oversizedPrefixSize), nil)
+	data := newClientData(t, protocol.TopicSubscription, payload)
+
+	code, err := env.send(context.Background(), data)
+
+	if code != exitcode.General || !errors.Is(err, mqueue.ErrFrameTooLarge) {
+		t.Errorf("send(%d) with a prefix of %d bytes = %d, %v, want %d, %v", data.Opcode(), oversizedPrefixSize, code, err, exitcode.General, mqueue.ErrFrameTooLarge)
 	}
 }
 
