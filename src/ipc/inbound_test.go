@@ -175,6 +175,37 @@ func TestNewInboundRejectsNilDecoder(t *testing.T) {
 	}
 }
 
+func TestNewInboundWithCapacityLimitsWaitingFrames(t *testing.T) {
+	const capacity = 4
+	ipcPath := testIPCPath(t)
+	in, err := NewInboundWithCapacity(ipcPath, capacity, ignoringDecoder)
+	if err != nil {
+		t.Fatalf("NewInboundWithCapacity(%q, %d) error = %v, want nil", ipcPath, capacity, err)
+	}
+	t.Cleanup(func() {
+		if err := in.Drop(); err != nil {
+			t.Errorf("Drop() error = %v, want nil", err)
+		}
+	})
+	sender := connect(t, ipcPath)
+
+	sent := 0
+	for {
+		err := sender.TimedSend([]byte(testFrame), time.Now())
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("TimedSend(%q) error = %v, want nil", testFrame, err)
+		}
+		sent++
+	}
+
+	if sent != capacity {
+		t.Errorf("frames accepted by NewInboundWithCapacity(%q, %d) = %d, want %d", ipcPath, capacity, sent, capacity)
+	}
+}
+
 func TestRecvDecodesFrame(t *testing.T) {
 	rec := &recordingDecoder{}
 	in := newTestInbound(t, testIPCPath(t), rec.decode)
