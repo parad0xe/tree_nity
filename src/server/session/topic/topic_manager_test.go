@@ -31,15 +31,26 @@ func topicManagerContext(t *testing.T) context.Context {
 	return ctx
 }
 
-// subscriptionReplyContext observes the start of reply transmission.
-type subscriptionReplyContext struct {
+// deliveryContext observes the start of message transmission.
+type deliveryContext struct {
 	context.Context
 	beforeSend func()
 }
 
-func (c subscriptionReplyContext) Deadline() (time.Time, bool) {
+func (c deliveryContext) Deadline() (time.Time, bool) {
 	c.beforeSend()
 	return c.Context.Deadline()
+}
+
+// subscriptionReplyContext observes context checks during subscription setup.
+type subscriptionReplyContext struct {
+	context.Context
+	onCheck func()
+}
+
+func (c subscriptionReplyContext) Err() error {
+	c.onCheck()
+	return c.Context.Err()
 }
 
 // newTopicManagerInbox creates a client queue that is removed after the test.
@@ -252,8 +263,8 @@ func TestConsumerNotificationsUseSharedDeadlineRenewal(t *testing.T) {
 				if got := subscriptionDeadline(t, target, "subscriber"); !got.Equal(want) {
 					t.Errorf("deadline after %s at 20s = %v, want %v", tt.name, got, want)
 				}
-				if err := response.SendToClient(t.Context(), metadata, protocol.ServerShutdown, protocol.NewServerShutdownPayload()); err != nil {
-					t.Fatalf("SendToClient(marker) after %s error = %v, want nil", tt.name, err)
+				if err := response.TrySendToClient(t.Context(), metadata, protocol.ServerShutdown, protocol.NewServerShutdownPayload()); err != nil {
+					t.Fatalf("TrySendToClient(marker) after %s error = %v, want nil", tt.name, err)
 				}
 				receiveTopicManagerReply(t, t.Context(), inbound, protocol.ServerShutdown)
 				<-time.After(11 * time.Second)
@@ -453,7 +464,7 @@ func TestConsumerExpirationCancelsBlockedDelivery(t *testing.T) {
 	target, lifetime, _ := subscriptionTarget(t, manager, "events")
 	inbound := expirationInbox(t, "consumer")
 	entered := make(chan struct{})
-	consumerCtx := subscriptionReplyContext{
+	consumerCtx := deliveryContext{
 		Context:    lifetime,
 		beforeSend: sync.OnceFunc(func() { close(entered) }),
 	}
@@ -687,8 +698,8 @@ func TestManagerConsumerInfoPropagatesStoppedContexts(t *testing.T) {
 	}
 }
 
-// TestManagerConsumerInfoTimesOutOnFullQueue checks bounded delivery for both replies.
-func TestManagerConsumerInfoTimesOutOnFullQueue(t *testing.T) {
+// TestManagerConsumerInfoRejectsFullQueueImmediately checks immediate failure for both replies.
+func TestManagerConsumerInfoRejectsFullQueueImmediately(t *testing.T) {
 	tests := []struct {
 		name     string
 		existing bool
@@ -710,8 +721,11 @@ func TestManagerConsumerInfoTimesOutOnFullQueue(t *testing.T) {
 			defer cancel()
 			payload := *protocol.NewConsumerInfoPayload("subscriber")
 			err := manager.ConsumerInfo(ctx, *protocol.NewClientMetadata(inbound.IPCPath()), payload)
-			if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, response.ErrReply) {
-				t.Errorf("ConsumerInfo(subscriber) with a full reply queue error = %v, want %v and %v", err, context.DeadlineExceeded, response.ErrReply)
+			if !errors.Is(err, os.ErrDeadlineExceeded) || !errors.Is(err, response.ErrReply) {
+				t.Errorf("ConsumerInfo(subscriber) with a full reply queue error = %v, want %v and %v", err, os.ErrDeadlineExceeded, response.ErrReply)
+			}
+			if err := ctx.Err(); err != nil {
+				t.Errorf("ConsumerInfo(subscriber) caller context after a full queue error = %v, want nil", err)
 			}
 		})
 	}
@@ -928,8 +942,8 @@ func TestManagerNewSubscriptionFinishesDuringShutdown(t *testing.T) {
 	shutdown := lifecycle.NewGracefulShutdown(requested)
 	ctx := topicManagerContext(t)
 	replyCtx := subscriptionReplyContext{
-		Context:    ctx,
-		beforeSend: sync.OnceFunc(func() { close(requested) }),
+		Context: ctx,
+		onCheck: sync.OnceFunc(func() { close(requested) }),
 	}
 	inbound := newTopicManagerInbox(t)
 	payload := *protocol.NewTopicSubscriptionPayload("consumer-1", "events", "user/", nil)
@@ -1023,9 +1037,10 @@ func TestManagerNewSubscriptionWaitsForConfirmation(t *testing.T) {
 	inbound := newTopicManagerInbox(t)
 	ctx := topicManagerContext(t)
 	var connection *consumer.Connection
+	var checked sync.Once
 	replyCtx := subscriptionReplyContext{
 		Context: ctx,
-		beforeSend: sync.OnceFunc(func() {
+		onCheck: func() {
 			target.mu.Lock()
 			stored, exists := target.consumerMap.Get("consumer-1")
 			if exists && stored != nil {
@@ -1033,15 +1048,16 @@ func TestManagerNewSubscriptionWaitsForConfirmation(t *testing.T) {
 			}
 			target.mu.Unlock()
 			if connection == nil {
-				t.Error("consumer-1 attachment before confirmation = nil, want a registered connection")
 				return
 			}
-			select {
-			case connection.HeartbeatChan <- struct{}{}:
-				t.Error("consumer-1 heartbeat before confirmation was consumed, want pending")
-			default:
-			}
-		}),
+			checked.Do(func() {
+				select {
+				case connection.HeartbeatChan <- struct{}{}:
+					t.Error("consumer-1 heartbeat before confirmation was consumed, want pending")
+				default:
+				}
+			})
+		},
 	}
 	payload := *protocol.NewTopicSubscriptionPayload("consumer-1", "events", "user/", nil)
 	if err := manager.NewSubscription(replyCtx, lifetime, lifecycle.GracefulShutdown{}, *protocol.NewClientMetadata(inbound.IPCPath()), payload); err != nil {
@@ -1050,6 +1066,7 @@ func TestManagerNewSubscriptionWaitsForConfirmation(t *testing.T) {
 	}
 	receiveTopicManagerReply(t, ctx, inbound, protocol.TopicSubscriptionReply)
 	if connection == nil {
+		t.Error("consumer-1 attachment before confirmation = nil, want a registered connection")
 		return
 	}
 	select {
@@ -1264,11 +1281,14 @@ func TestManagerNewSubscriptionRestoresFailedReply(t *testing.T) {
 			shutdownRequested := make(chan struct{})
 			shutdown := lifecycle.NewGracefulShutdown(shutdownRequested)
 			replyCtx = subscriptionReplyContext{
-				Context:    replyCtx,
-				beforeSend: sync.OnceFunc(func() { close(shutdownRequested) }),
+				Context: replyCtx,
+				onCheck: sync.OnceFunc(func() { close(shutdownRequested) }),
 			}
-			if err := manager.NewSubscription(replyCtx, lifetime, shutdown, metadata, payload); !errors.Is(err, response.ErrReply) || !errors.Is(err, context.DeadlineExceeded) {
-				t.Errorf("NewSubscription() with a full reply queue error = %v, want %v and %v", err, response.ErrReply, context.DeadlineExceeded)
+			if err := manager.NewSubscription(replyCtx, lifetime, shutdown, metadata, payload); !errors.Is(err, response.ErrReply) || !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Errorf("NewSubscription() with a full reply queue error = %v, want %v and %v", err, response.ErrReply, os.ErrDeadlineExceeded)
+			}
+			if err := replyCtx.Err(); err != nil {
+				t.Errorf("NewSubscription() caller context after a full queue error = %v, want nil", err)
 			}
 			if !shutdown.IsRequested() {
 				t.Error("shutdown before failed subscription confirmation was not requested, want requested")
@@ -1514,6 +1534,8 @@ func TestManagerListTopicsDuringCreation(t *testing.T) {
 	metadata := *protocol.NewClientMetadata(inbound.IPCPath())
 	const count = 128
 	start := make(chan struct{})
+	// Keep concurrent requests within the reply queue capacity.
+	pending := make(chan struct{}, 2)
 	results := make(chan error, 2)
 	var workers sync.WaitGroup
 	workers.Add(2)
@@ -1525,6 +1547,12 @@ func TestManagerListTopicsDuringCreation(t *testing.T) {
 		defer workers.Done()
 		<-start
 		for i := 0; i < count; i++ {
+			select {
+			case pending <- struct{}{}:
+			case <-ctx.Done():
+				results <- ctx.Err()
+				return
+			}
 			name := fmt.Sprintf("topic-%03d", i)
 			if err := manager.CreateTopic(ctx, ctx, lifecycle.GracefulShutdown{}, metadata, *protocol.NewCreateTopicPayload(name)); err != nil {
 				results <- fmt.Errorf("CreateTopic(%q): %w", name, err)
@@ -1537,6 +1565,12 @@ func TestManagerListTopicsDuringCreation(t *testing.T) {
 		defer workers.Done()
 		<-start
 		for i := 0; i < count; i++ {
+			select {
+			case pending <- struct{}{}:
+			case <-ctx.Done():
+				results <- ctx.Err()
+				return
+			}
 			if err := manager.ListTopics(ctx, metadata, *protocol.NewListTopicPayload()); err != nil {
 				results <- fmt.Errorf("ListTopics() request %d: %w", i, err)
 				return
@@ -1550,8 +1584,10 @@ func TestManagerListTopicsDuringCreation(t *testing.T) {
 		data, err := inbound.Recv(ctx)
 		if err != nil {
 			t.Errorf("Recv(%q) during %d creations and listings at reply %d error = %v, want nil", inbound.IPCPath(), count, i, err)
+			cancel()
 			break
 		}
+		<-pending
 		switch reply := data.Payload().(type) {
 		case *protocol.CreateTopicReplyPayload:
 			creations++
@@ -1779,6 +1815,8 @@ func TestManagerCheckTopicDuringCreation(t *testing.T) {
 	metadata := *protocol.NewClientMetadata(inbound.IPCPath())
 	const count = 128
 	start := make(chan struct{})
+	// Keep concurrent requests within the reply queue capacity.
+	pending := make(chan struct{}, 2)
 	results := make(chan error, 2)
 	var workers sync.WaitGroup
 	workers.Add(2)
@@ -1790,6 +1828,12 @@ func TestManagerCheckTopicDuringCreation(t *testing.T) {
 		defer workers.Done()
 		<-start
 		for i := 0; i < count; i++ {
+			select {
+			case pending <- struct{}{}:
+			case <-ctx.Done():
+				results <- ctx.Err()
+				return
+			}
 			name := fmt.Sprintf("topic-%03d", i)
 			if err := manager.CreateTopic(ctx, ctx, lifecycle.GracefulShutdown{}, metadata, *protocol.NewCreateTopicPayload(name)); err != nil {
 				results <- fmt.Errorf("CreateTopic(%q): %w", name, err)
@@ -1802,6 +1846,12 @@ func TestManagerCheckTopicDuringCreation(t *testing.T) {
 		defer workers.Done()
 		<-start
 		for i := 0; i < count; i++ {
+			select {
+			case pending <- struct{}{}:
+			case <-ctx.Done():
+				results <- ctx.Err()
+				return
+			}
 			if err := manager.CheckTopic(ctx, metadata, *protocol.NewCheckTopicPayload("events")); err != nil {
 				results <- fmt.Errorf("CheckTopic(events) request %d: %w", i, err)
 				return
@@ -1818,6 +1868,7 @@ func TestManagerCheckTopicDuringCreation(t *testing.T) {
 			cancel()
 			break
 		}
+		<-pending
 		switch data.Payload().(type) {
 		case *protocol.CreateTopicReplyPayload:
 			creations++
@@ -2553,6 +2604,42 @@ func TestRenewConsumerDeadlineSelectsIDOnSharedIPC(t *testing.T) {
 	}
 }
 
+// TestConsumerHeartbeatPropagatesReplyErrors checks failures other than queue capacity.
+func TestConsumerHeartbeatPropagatesReplyErrors(t *testing.T) {
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, expireCancel := context.WithDeadline(t.Context(), time.Unix(0, 0))
+	defer expireCancel()
+	tests := []struct {
+		name      string
+		ipcPath   string
+		ctx       context.Context
+		wantErr   error
+		wantReply bool
+	}{
+		{name: "invalid queue", ipcPath: "/invalid/queue", ctx: t.Context(), wantErr: mqueue.ErrInvalidName},
+		{name: "missing queue", ipcPath: fmt.Sprintf("/heartbeat.missing.%d", os.Getpid()), ctx: t.Context(), wantErr: os.ErrNotExist},
+		{name: "canceled context", ctx: canceled, wantErr: context.Canceled, wantReply: true},
+		{name: "expired context", ctx: expired, wantErr: context.DeadlineExceeded, wantReply: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ipcPath := tt.ipcPath
+			if ipcPath == "" {
+				ipcPath = newTopicManagerInbox(t).IPCPath()
+			}
+			manager := NewManager()
+			err := manager.ConsumerHeartbeat(tt.ctx, *protocol.NewClientMetadata(ipcPath))
+			if !errors.Is(err, tt.wantErr) {
+				t.Errorf("ConsumerHeartbeat(%q) error = %v, want %v", ipcPath, err, tt.wantErr)
+			}
+			if got := errors.Is(err, response.ErrReply); got != tt.wantReply {
+				t.Errorf("ConsumerHeartbeat(%q) matches ErrReply = %v, want %v", ipcPath, got, tt.wantReply)
+			}
+		})
+	}
+}
+
 // TestConsumerHeartbeatDropsReplyOnFullQueue checks renewal without waiting for the client.
 func TestConsumerHeartbeatDropsReplyOnFullQueue(t *testing.T) {
 	manager := NewManager()
@@ -2570,7 +2657,7 @@ func TestConsumerHeartbeatDropsReplyOnFullQueue(t *testing.T) {
 	metadata := *protocol.NewClientMetadata(inbound.IPCPath())
 	for i := range 3 {
 		if err := manager.ConsumerHeartbeat(ctx, metadata); err != nil {
-			t.Fatalf("ConsumerHeartbeat(subscriber) with a full queue at attempt %d error = %v, want nil", i, err)
+			t.Errorf("ConsumerHeartbeat(subscriber) with a full queue at attempt %d error = %v, want nil", i, err)
 		}
 		if err := manager.RenewConsumerDeadline(ctx, "subscriber", inbound.IPCPath()); err != nil {
 			t.Fatalf("RenewConsumerDeadline(subscriber) with a full queue at attempt %d error = %v, want nil", i, err)
@@ -2585,8 +2672,8 @@ func TestConsumerHeartbeatDropsReplyOnFullQueue(t *testing.T) {
 	for range count {
 		receiveTopicManagerReply(t, ctx, inbound, protocol.ServerShutdown)
 	}
-	if err := response.SendToClient(ctx, metadata, protocol.ServerShutdown, protocol.NewServerShutdownPayload()); err != nil {
-		t.Fatalf("SendToClient(marker) after draining the queue error = %v, want nil", err)
+	if err := response.TrySendToClient(ctx, metadata, protocol.ServerShutdown, protocol.NewServerShutdownPayload()); err != nil {
+		t.Fatalf("TrySendToClient(marker) after draining the queue error = %v, want nil", err)
 	}
 	receiveTopicManagerReply(t, ctx, inbound, protocol.ServerShutdown)
 	if err := manager.ConsumerHeartbeat(ctx, metadata); err != nil {
