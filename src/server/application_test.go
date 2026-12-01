@@ -875,8 +875,8 @@ func TestDispatchDoesNotReplyToNotifications(t *testing.T) {
 				t.Errorf("dispatch(%v, %q) = %d, %v, want %d and %v", tt.opcode, inbound.IPCPath(), code, err, exitcode.General, tt.wantErr)
 			}
 			// A marker sent after dispatch must be the first frame in the client queue.
-			if err := response.SendToClient(t.Context(), metadata, protocol.ServerShutdown, protocol.NewServerShutdownPayload()); err != nil {
-				t.Fatalf("SendToClient(ServerShutdown) after dispatch(%v) error = %v, want nil", tt.opcode, err)
+			if err := response.TrySendToClient(t.Context(), metadata, protocol.ServerShutdown, protocol.NewServerShutdownPayload()); err != nil {
+				t.Fatalf("TrySendToClient(ServerShutdown) after dispatch(%v) error = %v, want nil", tt.opcode, err)
 			}
 			receiveServerReply(t, inbound, protocol.ServerShutdown)
 		})
@@ -919,8 +919,8 @@ func TestDispatchConsumerDisconnectReleasesName(t *testing.T) {
 				shutdown = requestedShutdown()
 			}
 			dispatch(shutdown, protocol.ConsumerDisconnect, protocol.NewConsumerDisconnectPayload("subscriber"))
-			if err := response.SendToClient(ctx, metadata, protocol.ServerShutdown, protocol.NewServerShutdownPayload()); err != nil {
-				t.Fatalf("SendToClient(marker) after disconnect during %s error = %v, want nil", tt.name, err)
+			if err := response.TrySendToClient(ctx, metadata, protocol.ServerShutdown, protocol.NewServerShutdownPayload()); err != nil {
+				t.Fatalf("TrySendToClient(marker) after disconnect during %s error = %v, want nil", tt.name, err)
 			}
 			receiveServerReply(t, inbound, protocol.ServerShutdown)
 			dispatch(lifecycle.GracefulShutdown{}, protocol.TopicSubscription, subscription)
@@ -1648,6 +1648,41 @@ func TestListenContinuesAfterDroppedReply(t *testing.T) {
 	}
 }
 
+// TestListenDropsFullHeartbeatRepliesWithoutLogging checks quiet one-attempt replies.
+func TestListenDropsFullHeartbeatRepliesWithoutLogging(t *testing.T) {
+	app := newTestApplication(t)
+	client := newServerClientInbox(t)
+	subscriber := shutdownClientInbox(t, "subscriber")
+	stderr := captureStderr(t)
+	call := startCall(t, t.Context(), "listen()", func(ctx context.Context) (int, error) {
+		return app.listen(ctx, lifecycle.GracefulShutdown{})
+	})
+	sendCreateRequest(t, app, client.IPCPath(), "events")
+	receiveServerReply(t, client, protocol.CreateTopicReply)
+	sendShutdownRequest(t, app, subscriber.IPCPath(), protocol.TopicSubscription,
+		protocol.NewTopicSubscriptionPayload("subscriber", "events", "", nil))
+	receiveServerReply(t, subscriber, protocol.TopicSubscriptionReply)
+	fillServerClientInbox(t, subscriber)
+	for range 3 {
+		sendShutdownRequest(t, app, subscriber.IPCPath(), protocol.ConsumerHeartbeat,
+			protocol.NewConsumerHeartbeatPayload("subscriber"))
+	}
+	sendCheckRequest(t, app, client.IPCPath(), "events")
+	receiveServerReply(t, client, protocol.CheckTopicReply)
+	call.cancel()
+	if res := call.wait(t); res.Code() != exitcode.Success || !errors.Is(res.Err(), context.Canceled) {
+		t.Errorf("listen() after heartbeats on a full queue = %d, %v, want %d and %v", res.Code(), res.Err(), exitcode.Success, context.Canceled)
+	}
+	marker := t.Name()
+	logError(marker)
+	if err := stderr.pipe.SetReadDeadline(time.Now().Add(testTimeout)); err != nil {
+		t.Fatalf("SetReadDeadline(stderr) error = %v, want nil", err)
+	}
+	if line, err := stderr.reader.ReadString('\n'); err != nil || line != marker+"\n" {
+		t.Errorf("stderr after heartbeats on a full queue = %q, %v, want only marker %q", line, err, marker)
+	}
+}
+
 // TestListenIgnoresForeignClientIPC checks routing before processing or replying.
 func TestListenIgnoresForeignClientIPC(t *testing.T) {
 	tests := []struct {
@@ -1687,8 +1722,8 @@ func TestListenIgnoresForeignClientIPC(t *testing.T) {
 				t.Errorf("CheckTopic(events) after foreign request = %#v, want TopicNotFound", data.Payload())
 			}
 			metadata := *protocol.NewClientMetadata(path)
-			if err := response.SendToClient(t.Context(), metadata, protocol.ServerShutdown, protocol.NewServerShutdownPayload()); err != nil {
-				t.Fatalf("SendToClient(marker, %q) error = %v, want nil", path, err)
+			if err := response.TrySendToClient(t.Context(), metadata, protocol.ServerShutdown, protocol.NewServerShutdownPayload()); err != nil {
+				t.Fatalf("TrySendToClient(marker, %q) error = %v, want nil", path, err)
 			}
 			receiveServerReply(t, foreign, protocol.ServerShutdown)
 			call.cancel()

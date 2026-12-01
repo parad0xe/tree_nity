@@ -63,44 +63,44 @@ func fillInbound(t *testing.T, inbound *ipc.Inbound) {
 	}
 }
 
-// TestSendToClientSendsServerFrame checks the envelope and payload delivered to the client.
-func TestSendToClientSendsServerFrame(t *testing.T) {
+// TestTrySendToClientSendsCreateReply checks the envelope and payload delivered to the client.
+func TestTrySendToClientSendsCreateReply(t *testing.T) {
 	ctx := testContext(t)
 	inbound := newTestInbound(t, testIPCPath(t), protocol.Decode)
 	metadata := *protocol.NewClientMetadata(inbound.IPCPath())
-	if err := SendToClient(ctx, metadata, protocol.CreateTopicReply, protocol.NewCreateTopicReplyPayload()); err != nil {
-		t.Errorf("SendToClient(%q, CreateTopicReply) error = %v, want nil", inbound.IPCPath(), err)
+	if err := TrySendToClient(ctx, metadata, protocol.CreateTopicReply, protocol.NewCreateTopicReplyPayload()); err != nil {
+		t.Errorf("TrySendToClient(%q, CreateTopicReply) error = %v, want nil", inbound.IPCPath(), err)
 		return
 	}
 	data, err := inbound.Recv(ctx)
 	if err != nil {
-		t.Fatalf("Recv(%q) after SendToClient(CreateTopicReply) error = %v, want nil", inbound.IPCPath(), err)
+		t.Fatalf("Recv(%q) after TrySendToClient(CreateTopicReply) error = %v, want nil", inbound.IPCPath(), err)
 	}
 	if data.Emitter() != protocol.Server || data.Opcode() != protocol.CreateTopicReply {
-		t.Errorf("SendToClient(%q, CreateTopicReply) envelope = emitter %v, opcode %v, want %v and %v", inbound.IPCPath(), data.Emitter(), data.Opcode(), protocol.Server, protocol.CreateTopicReply)
+		t.Errorf("TrySendToClient(%q, CreateTopicReply) envelope = emitter %v, opcode %v, want %v and %v", inbound.IPCPath(), data.Emitter(), data.Opcode(), protocol.Server, protocol.CreateTopicReply)
 	}
 	if _, ok := data.Metadata().(*protocol.ServerMetadata); !ok {
-		t.Errorf("SendToClient(%q, CreateTopicReply) metadata = %T, want *protocol.ServerMetadata", inbound.IPCPath(), data.Metadata())
+		t.Errorf("TrySendToClient(%q, CreateTopicReply) metadata = %T, want *protocol.ServerMetadata", inbound.IPCPath(), data.Metadata())
 	}
 	if _, ok := data.Payload().(*protocol.CreateTopicReplyPayload); !ok {
-		t.Errorf("SendToClient(%q, CreateTopicReply) payload = %T, want *protocol.CreateTopicReplyPayload", inbound.IPCPath(), data.Payload())
+		t.Errorf("TrySendToClient(%q, CreateTopicReply) payload = %T, want *protocol.CreateTopicReplyPayload", inbound.IPCPath(), data.Payload())
 	}
 }
 
-// TestSendToClientRejectsInvalidPayloads checks validation before opening a client queue.
-func TestSendToClientRejectsInvalidPayloads(t *testing.T) {
+// TestTrySendToClientRejectsInvalidPayloads checks validation before opening a client queue.
+func TestTrySendToClientRejectsInvalidPayloads(t *testing.T) {
 	metadata := *protocol.NewClientMetadata("/missing")
-	err := SendToClient(testContext(t), metadata, protocol.CreateTopicReply, nil)
+	err := TrySendToClient(testContext(t), metadata, protocol.CreateTopicReply, nil)
 	if !errors.Is(err, protocol.ErrMissingPayload) {
-		t.Errorf("SendToClient(CreateTopicReply, nil) error = %v, want %v", err, protocol.ErrMissingPayload)
+		t.Errorf("TrySendToClient(CreateTopicReply, nil) error = %v, want %v", err, protocol.ErrMissingPayload)
 	}
 	if errors.Is(err, ErrReply) {
-		t.Errorf("SendToClient(CreateTopicReply, nil) error = %v, want a validation error without %v", err, ErrReply)
+		t.Errorf("TrySendToClient(CreateTopicReply, nil) error = %v, want a validation error without %v", err, ErrReply)
 	}
 }
 
-// TestSendToClientPropagatesQueueErrors checks that connection failures remain distinct from sends.
-func TestSendToClientPropagatesQueueErrors(t *testing.T) {
+// TestTrySendToClientPropagatesQueueErrors checks that connection failures remain distinct from sends.
+func TestTrySendToClientPropagatesQueueErrors(t *testing.T) {
 	tests := []struct {
 		name    string
 		ipcPath string
@@ -112,19 +112,19 @@ func TestSendToClientPropagatesQueueErrors(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			metadata := *protocol.NewClientMetadata(tt.ipcPath)
-			err := SendToClient(testContext(t), metadata, protocol.CreateTopicReply, protocol.NewCreateTopicReplyPayload())
+			err := TrySendToClient(testContext(t), metadata, protocol.CreateTopicReply, protocol.NewCreateTopicReplyPayload())
 			if !errors.Is(err, tt.wantErr) {
-				t.Errorf("SendToClient(%q, CreateTopicReply) error = %v, want %v", tt.ipcPath, err, tt.wantErr)
+				t.Errorf("TrySendToClient(%q, CreateTopicReply) error = %v, want %v", tt.ipcPath, err, tt.wantErr)
 			}
 			if errors.Is(err, ErrReply) {
-				t.Errorf("SendToClient(%q, CreateTopicReply) error = %v, want a connection error without %v", tt.ipcPath, err, ErrReply)
+				t.Errorf("TrySendToClient(%q, CreateTopicReply) error = %v, want a connection error without %v", tt.ipcPath, err, ErrReply)
 			}
 		})
 	}
 }
 
-// TestSendToClientPropagatesStoppedContexts checks cancellation and deadline identities.
-func TestSendToClientPropagatesStoppedContexts(t *testing.T) {
+// TestTrySendToClientPropagatesStoppedContexts checks cancellation and deadline identities.
+func TestTrySendToClientPropagatesStoppedContexts(t *testing.T) {
 	inbound := newTestInbound(t, testIPCPath(t), protocol.Decode)
 	metadata := *protocol.NewClientMetadata(inbound.IPCPath())
 	canceled, cancel := context.WithCancel(t.Context())
@@ -141,38 +141,41 @@ func TestSendToClientPropagatesStoppedContexts(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := SendToClient(tt.ctx, metadata, protocol.CreateTopicReply, protocol.NewCreateTopicReplyPayload())
+			err := TrySendToClient(tt.ctx, metadata, protocol.CreateTopicReply, protocol.NewCreateTopicReplyPayload())
 			if !errors.Is(err, tt.wantErr) || !errors.Is(err, ErrReply) {
-				t.Errorf("SendToClient(CreateTopicReply) with %s context error = %v, want %v and %v", tt.name, err, tt.wantErr, ErrReply)
+				t.Errorf("TrySendToClient(CreateTopicReply) with %s context error = %v, want %v and %v", tt.name, err, tt.wantErr, ErrReply)
 			}
 		})
 	}
 }
 
-// TestSendToClientTimesOutOnFullQueue checks that a pending send respects its deadline.
-func TestSendToClientTimesOutOnFullQueue(t *testing.T) {
+// TestTrySendToClientRejectsFullCreateReplyQueue checks immediate failure before the caller deadline.
+func TestTrySendToClientRejectsFullCreateReplyQueue(t *testing.T) {
 	inbound := newTestInbound(t, testIPCPath(t), protocol.Decode)
 	fillInbound(t, inbound)
-	ctx, cancel := context.WithTimeout(testContext(t), 20*time.Millisecond)
+	ctx, cancel := context.WithTimeout(testContext(t), time.Second)
 	defer cancel()
 	metadata := *protocol.NewClientMetadata(inbound.IPCPath())
-	err := SendToClient(ctx, metadata, protocol.CreateTopicReply, protocol.NewCreateTopicReplyPayload())
-	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, ErrReply) {
-		t.Errorf("SendToClient(%q, CreateTopicReply) with a full queue error = %v, want %v and %v", inbound.IPCPath(), err, context.DeadlineExceeded, ErrReply)
+	err := TrySendToClient(ctx, metadata, protocol.CreateTopicReply, protocol.NewCreateTopicReplyPayload())
+	if !errors.Is(err, os.ErrDeadlineExceeded) || !errors.Is(err, ErrReply) {
+		t.Errorf("TrySendToClient(%q, CreateTopicReply) with a full queue error = %v, want %v and %v", inbound.IPCPath(), err, os.ErrDeadlineExceeded, ErrReply)
+	}
+	if err := ctx.Err(); err != nil {
+		t.Errorf("caller context after TrySendToClient(CreateTopicReply) error = %v, want nil", err)
 	}
 }
 
-// TestSendToClientPropagatesSendErrors checks oversized frames after a queue has been opened.
-func TestSendToClientPropagatesSendErrors(t *testing.T) {
+// TestTrySendToClientPropagatesSendErrors checks oversized frames after a queue has been opened.
+func TestTrySendToClientPropagatesSendErrors(t *testing.T) {
 	inbound := newTestInbound(t, testIPCPath(t), protocol.Decode)
 	metadata := *protocol.NewClientMetadata(inbound.IPCPath())
 	topics := make([]string, 1024)
 	for i := range topics {
 		topics[i] = "events"
 	}
-	err := SendToClient(testContext(t), metadata, protocol.ListTopicReply, protocol.NewListTopicReplyPayload(topics))
+	err := TrySendToClient(testContext(t), metadata, protocol.ListTopicReply, protocol.NewListTopicReplyPayload(topics))
 	if !errors.Is(err, mqueue.ErrFrameTooLarge) || !errors.Is(err, ErrReply) {
-		t.Errorf("SendToClient(ListTopicReply, %d topics) error = %v, want %v and %v", len(topics), err, mqueue.ErrFrameTooLarge, ErrReply)
+		t.Errorf("TrySendToClient(ListTopicReply, %d topics) error = %v, want %v and %v", len(topics), err, mqueue.ErrFrameTooLarge, ErrReply)
 	}
 }
 

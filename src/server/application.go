@@ -125,8 +125,7 @@ func (app *application) listen(ctx context.Context, shutdown lifecycle.GracefulS
 				logError("server:", err)
 				var decodeErr *frameDecodeError
 				if errors.As(err, &decodeErr) {
-					if !strings.HasPrefix(decodeErr.metadata.ClientIPC(), ipc.ClientQueuePrefix) {
-						logError("server: ignoring non-client IPC", decodeErr.metadata.ClientIPC())
+					if !acceptClientIPC(decodeErr.metadata.ClientIPC()) {
 						continue
 					}
 					if replyErr := response.TrySendToClient(ctx, decodeErr.metadata, protocol.ErrorReply,
@@ -149,14 +148,22 @@ func (app *application) listen(ctx context.Context, shutdown lifecycle.GracefulS
 	}
 }
 
+// acceptClientIPC logs and rejects paths outside the client queue namespace.
+func acceptClientIPC(ipcPath string) bool {
+	if strings.HasPrefix(ipcPath, ipc.ClientQueuePrefix) {
+		return true
+	}
+	logError("server: ignoring non-client IPC", ipcPath)
+	return false
+}
+
 // dispatch routes validated client requests and returns their exit status.
 func (app *application) dispatch(ctx context.Context, shutdown lifecycle.GracefulShutdown, data protocol.Data) (int, error) {
 	metadata, ok := data.Metadata().(*protocol.ClientMetadata)
 	if !ok {
 		return exitcode.General, errUnhandledOpcode
 	}
-	if !strings.HasPrefix(metadata.ClientIPC(), ipc.ClientQueuePrefix) {
-		logError("server: ignoring non-client IPC", metadata.ClientIPC())
+	if !acceptClientIPC(metadata.ClientIPC()) {
 		return exitcode.Success, nil
 	}
 

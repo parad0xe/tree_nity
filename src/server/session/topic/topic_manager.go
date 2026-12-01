@@ -3,6 +3,7 @@ package topic
 import (
 	"context"
 	"errors"
+	"os"
 	"sync"
 
 	"tree_nity/src/ipc/id"
@@ -285,8 +286,13 @@ func (m *Manager) ConsumerDisconnect(ctx context.Context, metadata protocol.Clie
 }
 
 // ConsumerHeartbeat attempts an immediate reply after dispatch validates the session.
+// A full client queue silently drops the heartbeat reply.
 func (m *Manager) ConsumerHeartbeat(ctx context.Context, metadata protocol.ClientMetadata) error {
-	return response.TrySendToClient(ctx, metadata, protocol.ConsumerHeartbeatReply, protocol.NewConsumerHeartbeatReplyPayload())
+	err := response.TrySendToClient(ctx, metadata, protocol.ConsumerHeartbeatReply, protocol.NewConsumerHeartbeatReplyPayload())
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return nil
+	}
+	return err
 }
 
 // CheckTopic replies with existence or rejection status; ctx bounds delivery.
