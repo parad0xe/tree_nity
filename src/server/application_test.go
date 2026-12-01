@@ -638,8 +638,8 @@ func TestRunStopsWhenCancelled(t *testing.T) {
 	}
 }
 
-// TestRunFinishesReceivedRequestAfterShutdown checks that a signal leaves IPC active.
-func TestRunFinishesReceivedRequestAfterShutdown(t *testing.T) {
+// TestRunRejectsUnadmittedRequestAfterShutdown checks rejection while IPC remains active.
+func TestRunRejectsUnadmittedRequestAfterShutdown(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
 	defer cancel()
 	received := make(chan struct{})
@@ -682,13 +682,23 @@ func TestRunFinishesReceivedRequestAfterShutdown(t *testing.T) {
 	close(requestedChan)
 	close(resume)
 
-	data := receiveServerReply(t, client, protocol.CreateTopicReply)
-	if _, ok := data.Payload().(*protocol.CreateTopicReplyPayload); !ok {
-		t.Errorf("CreateTopic(events) after shutdown reply payload = %T, want *protocol.CreateTopicReplyPayload", data.Payload())
+	data := receiveServerReply(t, client, protocol.ServerShutdown)
+	if _, ok := data.Payload().(*protocol.ServerShutdownPayload); !ok {
+		t.Errorf("CreateTopic(events) after shutdown reply payload = %T, want *protocol.ServerShutdownPayload", data.Payload())
 	}
 	res := c.wait(t)
 	if res.Code() != exitcode.Success || res.Err() != nil {
 		t.Errorf("run() after receiving CreateTopic(events) then shutdown = %d, %v, want %d and nil", res.Code(), res.Err(), exitcode.Success)
+	}
+	if err := app.topicManager.ListTopics(ctx, *protocol.NewClientMetadata(client.IPCPath()), *protocol.NewListTopicPayload()); err != nil {
+		t.Errorf("ListTopics() after rejected creation error = %v, want nil", err)
+		return
+	}
+	data = receiveServerReply(t, client, protocol.ListTopicReply)
+	if payload, ok := data.Payload().(*protocol.ListTopicReplyPayload); !ok {
+		t.Errorf("ListTopics() after rejected creation payload = %T, want *protocol.ListTopicReplyPayload", data.Payload())
+	} else if topics := payload.Topics(); len(topics) != 0 {
+		t.Errorf("ListTopics() after rejected creation = %v, want no topics", topics)
 	}
 }
 

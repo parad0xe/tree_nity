@@ -121,6 +121,10 @@ func (m *Manager) ListTopics(ctx context.Context, metadata protocol.ClientMetada
 // CreateTopic replies with creation or rejection status and returns internal or IPC errors.
 // ctx bounds the reply; topicCtx must cover the topic's lifetime. Both must be non-nil.
 func (m *Manager) CreateTopic(ctx, topicCtx context.Context, shutdown lifecycle.GracefulShutdown, metadata protocol.ClientMetadata, payload protocol.CreateTopicPayload) error {
+	if shutdown.IsRequested() {
+		return response.TrySendToClient(ctx, metadata, protocol.ServerShutdown, protocol.NewServerShutdownPayload())
+	}
+
 	topicID := id.ID(payload.Topic())
 	if err := topicID.Validate(); err != nil {
 		return response.TrySendToClient(
