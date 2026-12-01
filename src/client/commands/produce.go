@@ -194,9 +194,6 @@ func (cmd *produceCommand) splitMessage(data []byte, atEOF bool) (advance int, t
 			}
 			return 0, nil, err
 		}
-		if len(value) == 0 {
-			return 0, nil, errEmptyValue
-		}
 
 		recordSize := 4 + len(key) + 4 + len(value)
 		return recordSize, data[:recordSize], nil
@@ -236,9 +233,6 @@ func (cmd *produceCommand) parseMessage(data []byte) ([]byte, []byte, error) {
 	}
 	if len(values[0]) == 0 {
 		return nil, nil, errEmptyKey
-	}
-	if len(values[1]) == 0 {
-		return nil, nil, errEmptyValue
 	}
 	return []byte(values[0]), []byte(values[1]), nil
 }
