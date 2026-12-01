@@ -82,13 +82,9 @@ func connectedTopicConsumer(t *testing.T, prefix, suffix string) *consumer.Consu
 	})
 	manager := consumer.NewManager()
 	consumerID := id.ID("consumer-1")
-	if err := manager.AddConsumer(consumerID, "events", 0, prefix, ipcPath); err != nil {
-		t.Errorf("AddConsumer(%q, events, 0, %q, %q) error = %v, want nil", consumerID, prefix, ipcPath, err)
-		return nil
-	}
-	c, err := manager.GetConsumer(consumerID)
+	c, _, err := manager.Subscribe(t.Context(), consumerID, "events", nil, prefix, ipcPath)
 	if err != nil {
-		t.Errorf("GetConsumer(%q) error = %v, want nil", consumerID, err)
+		t.Errorf("Subscribe(%q, events, nil, %q, %q) error = %v, want nil", consumerID, prefix, ipcPath, err)
 		return nil
 	}
 	t.Cleanup(func() {
@@ -96,10 +92,6 @@ func connectedTopicConsumer(t *testing.T, prefix, suffix string) *consumer.Consu
 			t.Errorf("DisconnectConsumer(%q) error = %v, want nil", consumerID, err)
 		}
 	})
-	if err := manager.ConnectConsumer(context.Background(), c); err != nil {
-		t.Errorf("ConnectConsumer(%q) to %q error = %v, want nil", consumerID, ipcPath, err)
-		return nil
-	}
 	return c
 }
 
@@ -517,29 +509,29 @@ func TestTopicConsumerShutdown(t *testing.T) {
 	}
 }
 
-// TestTopicConsumerWorkersAwaitConfirmation checks heartbeat processing after confirmation.
+// TestTopicConsumerWorkersAwaitConfirmation checks deadline initialization after confirmation.
 func TestTopicConsumerWorkersAwaitConfirmation(t *testing.T) {
-	topic, ctx, _ := newTestTopic(t)
-	c := connectedTopicConsumer(t, "events/", "pending")
-	if c == nil {
-		return
-	}
-	confirmed := make(chan struct{})
-	if err := topic.upsertConsumer(ctx, c, confirmed, nil, nil); err != nil {
-		t.Errorf("upsertConsumer(consumer-1) before confirmation error = %v, want nil", err)
-		return
-	}
-	select {
-	case c.Connection().HeartbeatChan <- struct{}{}:
-		t.Error("consumer-1 heartbeat before confirmation was consumed, want pending")
-	default:
-	}
-	close(confirmed)
-	select {
-	case c.Connection().HeartbeatChan <- struct{}{}:
-	case <-time.After(5 * time.Second):
-		t.Error("consumer-1 heartbeat after confirmation was not consumed within 5s, want consumed")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		topic, ctx, _ := newTestTopic(t)
+		c := connectedTopicConsumer(t, "events/", "pending")
+		if c == nil {
+			return
+		}
+		confirmed := make(chan struct{})
+		if err := topic.upsertConsumer(ctx, c, confirmed, nil, nil); err != nil {
+			t.Errorf("upsertConsumer(consumer-1) before confirmation error = %v, want nil", err)
+			return
+		}
+		synctest.Wait()
+		if got := subscriptionDeadline(t, topic, "consumer-1"); !got.IsZero() {
+			t.Errorf("deadline for consumer-1 before confirmation = %v, want zero", got)
+		}
+		close(confirmed)
+		synctest.Wait()
+		if got, want := subscriptionDeadline(t, topic, "consumer-1"), time.Now().Add(consumerTimeout); !got.Equal(want) {
+			t.Errorf("deadline for consumer-1 after confirmation = %v, want %v", got, want)
+		}
+	})
 }
 
 // TestConsumerTimeoutStartsAfterConfirmation checks that a pending reply cannot expire a consumer.
@@ -823,8 +815,8 @@ func TestTopicUpsertRejectsDuplicateConnection(t *testing.T) {
 // TestTopicUpsertRejectsDisconnectedConsumer checks that valid metadata alone cannot start workers.
 func TestTopicUpsertRejectsDisconnectedConsumer(t *testing.T) {
 	manager := consumer.NewManager()
-	if err := manager.AddConsumer("consumer-1", "events", 0, "", "/unused"); err != nil {
-		t.Errorf("AddConsumer(consumer-1, events, 0, empty prefix, /unused) error = %v, want nil", err)
+	if err := storeTopicConsumer(t, manager, "consumer-1", "events", 0, "", "/unused"); err != nil {
+		t.Errorf("storeTopicConsumer(consumer-1, events, 0, empty prefix, /unused) error = %v, want nil", err)
 		return
 	}
 	c, err := manager.GetConsumer("consumer-1")

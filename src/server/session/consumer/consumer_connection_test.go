@@ -162,9 +162,6 @@ func TestNewConnection(t *testing.T) {
 			if tt.connection.AcknowledgedChan == nil {
 				t.Errorf("newConnection(%q).AcknowledgedChan for %s connection = nil, want an initialized channel", ipcPath, tt.name)
 			}
-			if tt.connection.HeartbeatChan == nil {
-				t.Errorf("newConnection(%q).HeartbeatChan for %s connection = nil, want an initialized channel", ipcPath, tt.name)
-			}
 			if tt.connection.Done() == nil {
 				t.Errorf("Done() for %s connection to %q = nil, want a cancellation signal", tt.name, ipcPath)
 			}
@@ -180,9 +177,6 @@ func TestNewConnection(t *testing.T) {
 	}
 	if first.AcknowledgedChan == second.AcknowledgedChan {
 		t.Errorf("newConnection(%q) twice shared AcknowledgedChan %v, want distinct channels", ipcPath, first.AcknowledgedChan)
-	}
-	if first.HeartbeatChan == second.HeartbeatChan {
-		t.Errorf("newConnection(%q) twice shared HeartbeatChan %v, want distinct channels", ipcPath, first.HeartbeatChan)
 	}
 	if first.Done() == second.Done() {
 		t.Errorf("newConnection(%q) twice shared Done() %v, want distinct signals", ipcPath, first.Done())
@@ -275,16 +269,6 @@ func TestConnectionDoneUnblocksSend(t *testing.T) {
 		{name: "acknowledgement", send: func(c *Connection, abort <-chan struct{}) string {
 			select {
 			case c.AcknowledgedChan <- 7:
-				return "sent"
-			case <-c.Done():
-				return "canceled"
-			case <-abort:
-				return "timed out"
-			}
-		}},
-		{name: "heartbeat", send: func(c *Connection, abort <-chan struct{}) string {
-			select {
-			case c.HeartbeatChan <- struct{}{}:
 				return "sent"
 			case <-c.Done():
 				return "canceled"

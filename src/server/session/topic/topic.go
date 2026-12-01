@@ -677,21 +677,6 @@ func (t *Topic) listenHeartbeat(ctx context.Context, c *subscription) {
 			return
 		case <-timer.C:
 		case <-c.liveness.changed:
-		case _, ok := <-c.connection.HeartbeatChan:
-			if !ok {
-				return
-			}
-			t.mu.Lock()
-			stored, exists := t.consumerMap.Get(c.info.ID())
-			if !exists || stored.connection != c.connection {
-				t.mu.Unlock()
-				return
-			}
-			err := t.renewConsumerDeadline(ctx, c.info.ID(), c.info.IPCPath())
-			t.mu.Unlock()
-			if err != nil {
-				return
-			}
 		}
 	}
 }
