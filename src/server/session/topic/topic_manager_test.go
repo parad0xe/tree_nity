@@ -69,6 +69,29 @@ func newTopicManagerInbox(t *testing.T) *ipc.Inbound {
 	return inbound
 }
 
+// storeTopicConsumer seeds disconnected metadata through the subscription lifecycle.
+func storeTopicConsumer(t *testing.T, manager *consumer.Manager, consumerID id.ID, topic string, offset uint32, prefix, ipcPath string) error {
+	t.Helper()
+	path := fmt.Sprintf("/topic-seed.%d.%s", os.Getpid(), strings.ReplaceAll(t.Name(), "/", "."))
+	inbound, err := ipc.NewInbound(path, protocol.Decode)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := inbound.Drop(); err != nil {
+			t.Errorf("Drop(%q) after metadata setup error = %v, want nil", path, err)
+		}
+	}()
+	c, _, err := manager.Subscribe(t.Context(), consumerID, topic, &offset, prefix, path)
+	if err != nil {
+		return err
+	}
+	if err := manager.DisconnectConsumer(c); err != nil {
+		return err
+	}
+	return manager.UpdateInfo(consumerID, nil, nil, nil, &ipcPath)
+}
+
 // receiveTopicManagerReply checks the server envelope before returning the response.
 func receiveTopicManagerReply(t *testing.T, ctx context.Context, inbound *ipc.Inbound, opcode protocol.Opcode) protocol.Data {
 	t.Helper()
@@ -304,8 +327,8 @@ func TestRenewConsumerDeadlineRejectsMissingConnections(t *testing.T) {
 				subscriptionTarget(t, manager, "events")
 			}
 			if tt.existing {
-				if err := manager.consumerManager.AddConsumer("subscriber", "events", 17, "", "/subscriber"); err != nil {
-					t.Fatalf("AddConsumer(subscriber) during setup error = %v, want nil", err)
+				if err := storeTopicConsumer(t, manager.consumerManager, "subscriber", "events", 17, "", "/subscriber"); err != nil {
+					t.Fatalf("storeTopicConsumer(subscriber) during setup error = %v, want nil", err)
 				}
 			}
 			err := manager.RenewConsumerDeadline(t.Context(), "subscriber", "/subscriber")
@@ -533,8 +556,8 @@ func TestManagerConsumerInfoRepliesWithStoredMetadata(t *testing.T) {
 			}
 			for i := 0; i < tt.count; i++ {
 				consumerID := id.ID(fmt.Sprintf("consumer-%03d", i))
-				if err := manager.consumerManager.AddConsumer(consumerID, "events", 7, tt.prefix, subscriberIPC); err != nil {
-					t.Fatalf("AddConsumer(%q) during setup error = %v, want nil", consumerID, err)
+				if err := storeTopicConsumer(t, manager.consumerManager, consumerID, "events", 7, tt.prefix, subscriberIPC); err != nil {
+					t.Fatalf("storeTopicConsumer(%q) during setup error = %v, want nil", consumerID, err)
 				}
 			}
 			consumerID := id.ID(fmt.Sprintf("consumer-%03d", tt.count-1))
@@ -543,8 +566,8 @@ func TestManagerConsumerInfoRepliesWithStoredMetadata(t *testing.T) {
 				t.Fatalf("GetConsumer(%q) during setup error = %v, want nil", consumerID, err)
 			}
 			if tt.connected {
-				if err := manager.consumerManager.ConnectConsumer(ctx, c); err != nil {
-					t.Fatalf("ConnectConsumer(%q) during setup error = %v, want nil", consumerID, err)
+				if c, _, err = manager.consumerManager.Subscribe(ctx, consumerID, c.Info.Topic(), nil, c.Info.Prefix(), c.Info.IPCPath()); err != nil {
+					t.Fatalf("Subscribe(%q) during setup error = %v, want nil", consumerID, err)
 				}
 				t.Cleanup(func() {
 					if err := manager.consumerManager.DisconnectConsumer(c); err != nil {
@@ -573,8 +596,11 @@ func TestManagerConsumerInfoRepliesWithStoredMetadata(t *testing.T) {
 			} else if stored.Info.Topic() != "events" || stored.Info.Offset() != tt.offset || stored.Info.Prefix() != tt.prefix || stored.Info.IPCPath() != subscriberIPC {
 				t.Errorf("stored %q after ConsumerInfo = %+v, want events, offset %d, prefix %q and IPC %q", consumerID, stored.Info, tt.offset, tt.prefix, subscriberIPC)
 			}
-			if got := manager.consumerManager.Len(); got != uint64(tt.count) {
-				t.Errorf("consumer count after ConsumerInfo(%q) = %d, want %d", consumerID, got, tt.count)
+			for i := 0; i < tt.count; i++ {
+				consumerID := id.ID(fmt.Sprintf("consumer-%03d", i))
+				if _, err := manager.consumerManager.GetConsumer(consumerID); err != nil {
+					t.Errorf("GetConsumer(%q) after ConsumerInfo error = %v, want nil", consumerID, err)
+				}
 			}
 			if connection := c.Connection(); tt.connected {
 				if connection == nil {
@@ -608,8 +634,8 @@ func TestManagerConsumerInfoRejectsUnknownSubscriber(t *testing.T) {
 			manager := NewManager()
 			for i := 0; i < tt.count; i++ {
 				consumerID := id.ID(fmt.Sprintf("consumer-%03d", i))
-				if err := manager.consumerManager.AddConsumer(consumerID, "events", 17, "user/", "/saved-consumer"); err != nil {
-					t.Fatalf("AddConsumer(%q) during setup error = %v, want nil", consumerID, err)
+				if err := storeTopicConsumer(t, manager.consumerManager, consumerID, "events", 17, "user/", "/saved-consumer"); err != nil {
+					t.Fatalf("storeTopicConsumer(%q) during setup error = %v, want nil", consumerID, err)
 				}
 			}
 			ctx := topicManagerContext(t)
@@ -626,8 +652,14 @@ func TestManagerConsumerInfoRejectsUnknownSubscriber(t *testing.T) {
 			} else if reply.Kind() != protocol.ClientNotFound || reply.Reason() == "" {
 				t.Errorf("ConsumerInfo(missing) rejection = %v, %q, want %v and a nonempty reason", reply.Kind(), reply.Reason(), protocol.ClientNotFound)
 			}
-			if got := manager.consumerManager.Len(); got != uint64(tt.count) {
-				t.Errorf("consumer count after ConsumerInfo(missing) = %d, want %d", got, tt.count)
+			if _, err := manager.consumerManager.GetConsumer("missing"); !errors.Is(err, consumer.ErrNotFound) {
+				t.Errorf("GetConsumer(missing) after ConsumerInfo error = %v, want %v", err, consumer.ErrNotFound)
+			}
+			for i := 0; i < tt.count; i++ {
+				consumerID := id.ID(fmt.Sprintf("consumer-%03d", i))
+				if _, err := manager.consumerManager.GetConsumer(consumerID); err != nil {
+					t.Errorf("GetConsumer(%q) after ConsumerInfo(missing) error = %v, want nil", consumerID, err)
+				}
 			}
 		})
 	}
@@ -651,8 +683,8 @@ func TestManagerConsumerInfoPropagatesQueueErrors(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			manager := NewManager()
 			if tt.existing {
-				if err := manager.consumerManager.AddConsumer("subscriber", "events", 17, "user/", "/saved-consumer"); err != nil {
-					t.Fatalf("AddConsumer(subscriber) during setup error = %v, want nil", err)
+				if err := storeTopicConsumer(t, manager.consumerManager, "subscriber", "events", 17, "user/", "/saved-consumer"); err != nil {
+					t.Fatalf("storeTopicConsumer(subscriber) during setup error = %v, want nil", err)
 				}
 			}
 			payload := *protocol.NewConsumerInfoPayload("subscriber")
@@ -684,8 +716,8 @@ func TestManagerConsumerInfoPropagatesStoppedContexts(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			manager := NewManager()
 			if tt.existing {
-				if err := manager.consumerManager.AddConsumer("subscriber", "events", 17, "user/", "/saved-consumer"); err != nil {
-					t.Fatalf("AddConsumer(subscriber) during setup error = %v, want nil", err)
+				if err := storeTopicConsumer(t, manager.consumerManager, "subscriber", "events", 17, "user/", "/saved-consumer"); err != nil {
+					t.Fatalf("storeTopicConsumer(subscriber) during setup error = %v, want nil", err)
 				}
 			}
 			inbound := newTopicManagerInbox(t)
@@ -711,8 +743,8 @@ func TestManagerConsumerInfoRejectsFullQueueImmediately(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			manager := NewManager()
 			if tt.existing {
-				if err := manager.consumerManager.AddConsumer("subscriber", "events", 17, "user/", "/saved-consumer"); err != nil {
-					t.Fatalf("AddConsumer(subscriber) during setup error = %v, want nil", err)
+				if err := storeTopicConsumer(t, manager.consumerManager, "subscriber", "events", 17, "user/", "/saved-consumer"); err != nil {
+					t.Fatalf("storeTopicConsumer(subscriber) during setup error = %v, want nil", err)
 				}
 			}
 			inbound := newTopicManagerInbox(t)
@@ -760,8 +792,8 @@ func TestManagerAcknowledgementRejectsMissingConnections(t *testing.T) {
 				subscriptionTarget(t, manager, "events")
 			}
 			if tt.existing {
-				if err := manager.consumerManager.AddConsumer("subscriber", "events", 17, "", "/subscriber"); err != nil {
-					t.Fatalf("AddConsumer(subscriber) during setup error = %v, want nil", err)
+				if err := storeTopicConsumer(t, manager.consumerManager, "subscriber", "events", 17, "", "/subscriber"); err != nil {
+					t.Fatalf("storeTopicConsumer(subscriber) during setup error = %v, want nil", err)
 				}
 			}
 			payload := *protocol.NewAcknowledgementPayload("subscriber", 18)
@@ -791,8 +823,8 @@ func TestManagerConsumerDisconnectRejectsMissingConnections(t *testing.T) {
 				subscriptionTarget(t, manager, "events")
 			}
 			if tt.existing {
-				if err := manager.consumerManager.AddConsumer("subscriber", "events", 17, "user/", "/subscriber"); err != nil {
-					t.Fatalf("AddConsumer(subscriber) during setup error = %v, want nil", err)
+				if err := storeTopicConsumer(t, manager.consumerManager, "subscriber", "events", 17, "user/", "/subscriber"); err != nil {
+					t.Fatalf("storeTopicConsumer(subscriber) during setup error = %v, want nil", err)
 				}
 			}
 			err := manager.ConsumerDisconnect(t.Context(), *protocol.NewClientMetadata("/subscriber"), *protocol.NewConsumerDisconnectPayload("subscriber"))
@@ -892,12 +924,11 @@ func TestManagerNewSubscriptionRejectsShutdown(t *testing.T) {
 			manager := NewManager()
 			target, lifetime, _ := subscriptionTarget(t, manager, "events")
 			if tt.existing {
-				if err := manager.consumerManager.AddConsumer("consumer-1", "old", 17, "old/", "/old"); err != nil {
-					t.Errorf("AddConsumer(consumer-1, old, 17) during setup error = %v, want nil", err)
+				if err := storeTopicConsumer(t, manager.consumerManager, "consumer-1", "old", 17, "old/", "/old"); err != nil {
+					t.Errorf("storeTopicConsumer(consumer-1, old, 17) during setup error = %v, want nil", err)
 					return
 				}
 			}
-			wantCount := manager.consumerManager.Len()
 			requested := make(chan struct{})
 			shutdown := lifecycle.NewGracefulShutdown(requested)
 			close(requested)
@@ -912,9 +943,6 @@ func TestManagerNewSubscriptionRejectsShutdown(t *testing.T) {
 			data := receiveTopicManagerReply(t, ctx, inbound, protocol.ServerShutdown)
 			if _, ok := data.Payload().(*protocol.ServerShutdownPayload); !ok {
 				t.Errorf("NewSubscription() during shutdown payload = %T, want *protocol.ServerShutdownPayload", data.Payload())
-			}
-			if got := manager.consumerManager.Len(); got != wantCount {
-				t.Errorf("consumer count after rejected subscription during shutdown = %d, want %d", got, wantCount)
 			}
 			stored, err := manager.consumerManager.GetConsumer("consumer-1")
 			if tt.existing {
@@ -993,8 +1021,8 @@ func TestManagerNewSubscriptionConfirmsAttachment(t *testing.T) {
 			target, lifetime, _ := subscriptionTarget(t, manager, "events")
 			inbound := newTopicManagerInbox(t)
 			if tt.existing {
-				if err := manager.consumerManager.AddConsumer("consumer-1", "events", 17, "old/", "/old"); err != nil {
-					t.Fatalf("AddConsumer(consumer-1, events, 17) during setup error = %v, want nil", err)
+				if err := storeTopicConsumer(t, manager.consumerManager, "consumer-1", "events", 17, "old/", "/old"); err != nil {
+					t.Fatalf("storeTopicConsumer(consumer-1, events, 17) during setup error = %v, want nil", err)
 				}
 			}
 			replyCtx, cancelReply := context.WithCancel(topicManagerContext(t))
@@ -1162,8 +1190,8 @@ func TestManagerNewSubscriptionRejectsRequests(t *testing.T) {
 			} else if reply.Kind() != tt.wantKind || reply.Reason() == "" {
 				t.Errorf("NewSubscription(%q, %q) rejection = %v, %q, want %v and a nonempty reason", tt.clientID, tt.topic, reply.Kind(), reply.Reason(), tt.wantKind)
 			}
-			if got := manager.consumerManager.Len(); got != 0 {
-				t.Errorf("consumer count after rejected subscription = %d, want 0", got)
+			if _, err := manager.consumerManager.GetConsumer(id.ID(tt.clientID)); !errors.Is(err, consumer.ErrNotFound) {
+				t.Errorf("GetConsumer(%q) after rejected subscription error = %v, want %v", tt.clientID, err, consumer.ErrNotFound)
 			}
 		})
 	}
@@ -1207,8 +1235,8 @@ func TestManagerNewSubscriptionRestoresFailedAttachment(t *testing.T) {
 	if err := manager.NewSubscription(ctx, lifetime, lifecycle.GracefulShutdown{}, metadata, payload); !errors.Is(err, ErrConsumerTrieUninitialized) {
 		t.Errorf("NewSubscription() with invalid prefix index error = %v, want %v", err, ErrConsumerTrieUninitialized)
 	}
-	if got := manager.consumerManager.Len(); got != 0 {
-		t.Errorf("consumer count after failed attachment = %d, want 0", got)
+	if _, err := manager.consumerManager.GetConsumer("consumer-1"); !errors.Is(err, consumer.ErrNotFound) {
+		t.Errorf("GetConsumer(consumer-1) after failed attachment error = %v, want %v", err, consumer.ErrNotFound)
 	}
 	target.consumerTrie = NewConsumerTrie()
 	if err := manager.NewSubscription(ctx, lifetime, lifecycle.GracefulShutdown{}, metadata, payload); err != nil {
@@ -1265,8 +1293,8 @@ func TestManagerNewSubscriptionRestoresFailedReply(t *testing.T) {
 			manager := NewManager()
 			target, lifetime, _ := subscriptionTarget(t, manager, "events")
 			if tt.existing {
-				if err := manager.consumerManager.AddConsumer("consumer-1", "old", 17, "old/", "/old"); err != nil {
-					t.Fatalf("AddConsumer(consumer-1, old, 17) error = %v, want nil", err)
+				if err := storeTopicConsumer(t, manager.consumerManager, "consumer-1", "old", 17, "old/", "/old"); err != nil {
+					t.Fatalf("storeTopicConsumer(consumer-1, old, 17) error = %v, want nil", err)
 				}
 			}
 			inbound := newTopicManagerInbox(t)
@@ -1339,8 +1367,8 @@ func TestManagerNewSubscriptionPropagatesSetupErrors(t *testing.T) {
 			if err := manager.NewSubscription(topicManagerContext(t), tt.ctx, lifecycle.GracefulShutdown{}, *protocol.NewClientMetadata(tt.ipcPath), payload); !errors.Is(err, tt.wantErr) {
 				t.Errorf("NewSubscription() with %s error = %v, want %v", tt.name, err, tt.wantErr)
 			}
-			if got := manager.consumerManager.Len(); got != 0 {
-				t.Errorf("consumer count after %s = %d, want 0", tt.name, got)
+			if _, err := manager.consumerManager.GetConsumer("consumer-1"); !errors.Is(err, consumer.ErrNotFound) {
+				t.Errorf("GetConsumer(consumer-1) after %s error = %v, want %v", tt.name, err, consumer.ErrNotFound)
 			}
 		})
 	}
@@ -1356,8 +1384,8 @@ func TestNewManagerInitializesState(t *testing.T) {
 		t.Error("NewManager() consumer manager = nil, want an initialized manager")
 		return
 	}
-	if err := manager.consumerManager.AddConsumer("consumer-1", "events", 0, "", "/client"); err != nil {
-		t.Errorf("AddConsumer(consumer-1, events, 0, empty prefix, /client) after NewManager() error = %v, want nil", err)
+	if err := storeTopicConsumer(t, manager.consumerManager, "consumer-1", "events", 0, "", "/client"); err != nil {
+		t.Errorf("storeTopicConsumer(consumer-1, events, 0, empty prefix, /client) after NewManager() error = %v, want nil", err)
 	}
 }
 

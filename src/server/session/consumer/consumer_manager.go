@@ -78,17 +78,6 @@ func (m *Manager) Subscribe(ctx context.Context, id id.ID, topic string, offset 
 	return c, previous, nil
 }
 
-// Len returns the number of stored consumers, or zero for a nil or uninitialized manager.
-func (m *Manager) Len() uint64 {
-	if err := m.validate(); err != nil {
-		return 0
-	}
-
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.consumerTable.Len()
-}
-
 // GetConsumer returns a disconnected snapshot of stored metadata.
 func (m *Manager) GetConsumer(id id.ID) (*Consumer, error) {
 	if err := m.validate(); err != nil {
@@ -98,34 +87,6 @@ func (m *Manager) GetConsumer(id id.ID) (*Consumer, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.getConsumer(id)
-}
-
-// AddConsumer validates and stores metadata without opening a connection.
-func (m *Manager) AddConsumer(id id.ID, topic string, offset uint32, prefix string, ipcPath string) error {
-	if err := m.validate(); err != nil {
-		return err
-	}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.addConsumer(id, topic, offset, prefix, ipcPath)
-}
-
-// ConnectConsumer reserves the ID and opens its current queue, tied to ctx.
-func (m *Manager) ConnectConsumer(ctx context.Context, c *Consumer) error {
-	if err := m.validate(); err != nil {
-		return err
-	}
-	if err := c.Validate(); err != nil {
-		return err
-	}
-
-	// Serialize opening with disconnection for this consumer.
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.connectConsumer(ctx, c)
 }
 
 // DisconnectConsumer closes a consumer connection and releases its ID.

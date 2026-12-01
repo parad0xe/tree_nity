@@ -18,6 +18,18 @@ import (
 	"tree_nity/src/server/utils/hashmap"
 )
 
+func addTestConsumer(manager *Manager, consumerID id.ID, topic string, offset uint32, prefix, ipcPath string) error {
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	return manager.addConsumer(consumerID, topic, offset, prefix, ipcPath)
+}
+
+func storedTestConsumerCount(manager *Manager) uint64 {
+	manager.mu.RLock()
+	defer manager.mu.RUnlock()
+	return manager.consumerTable.Len()
+}
+
 func newTestManager(t *testing.T, infos ...Info) *Manager {
 	t.Helper()
 	manager := NewManager()
@@ -26,8 +38,8 @@ func newTestManager(t *testing.T, infos ...Info) *Manager {
 		return nil
 	}
 	for _, info := range infos {
-		if err := manager.AddConsumer(info.id, info.topic, info.offset, info.prefix, info.ipcPath); err != nil {
-			t.Errorf("AddConsumer(%q, %q, %d, %q, %q) during setup error = %v, want nil", info.id, info.topic, info.offset, info.prefix, info.ipcPath, err)
+		if err := addTestConsumer(manager, info.id, info.topic, info.offset, info.prefix, info.ipcPath); err != nil {
+			t.Errorf("addConsumer(%q, %q, %d, %q, %q) during setup error = %v, want nil", info.id, info.topic, info.offset, info.prefix, info.ipcPath, err)
 			return nil
 		}
 	}
@@ -55,16 +67,23 @@ func openTestConsumer(t *testing.T, manager *Manager, consumerID id.ID) *Consume
 
 func connectTestConsumer(t *testing.T, manager *Manager, consumerID id.ID) *Consumer {
 	t.Helper()
-	c := openTestConsumer(t, manager, consumerID)
-	if c == nil {
+	stored := openTestConsumer(t, manager, consumerID)
+	if stored == nil {
 		return nil
 	}
-	if err := manager.ConnectConsumer(context.Background(), c); err != nil {
-		t.Errorf("ConnectConsumer() for consumer %q error = %v, want nil", consumerID, err)
+	info := stored.Info
+	c, _, err := manager.Subscribe(t.Context(), consumerID, info.topic, &info.offset, info.prefix, info.ipcPath)
+	if err != nil {
+		t.Errorf("Subscribe(%q) error = %v, want nil", consumerID, err)
 		return nil
 	}
+	t.Cleanup(func() {
+		if err := manager.DisconnectConsumer(c); err != nil {
+			t.Errorf("DisconnectConsumer(%q) error = %v, want nil", consumerID, err)
+		}
+	})
 	if c.Connection() == nil {
-		t.Errorf("Connection() for consumer %q after ConnectConsumer() = nil, want an initialized connection", consumerID)
+		t.Errorf("Connection(%q) after Subscribe() = nil, want an initialized connection", consumerID)
 		return nil
 	}
 	return c
@@ -95,8 +114,8 @@ func TestManagerSubscribeSelectsOffset(t *testing.T) {
 			manager := NewManager()
 			original := Info{id: "consumer-1", topic: "old", offset: 17, prefix: "old/", ipcPath: "/old"}
 			if tt.existing {
-				if err := manager.AddConsumer(original.id, original.topic, original.offset, original.prefix, original.ipcPath); err != nil {
-					t.Fatalf("AddConsumer(%+v) during setup error = %v, want nil", original, err)
+				if err := addTestConsumer(manager, original.id, original.topic, original.offset, original.prefix, original.ipcPath); err != nil {
+					t.Fatalf("addConsumer(%+v) during setup error = %v, want nil", original, err)
 				}
 			}
 			c, previous, err := manager.Subscribe(t.Context(), original.id, tt.topic, tt.offset, "user/", ipcPath)
@@ -170,8 +189,8 @@ func TestManagerSubscribeFailurePreservesState(t *testing.T) {
 			manager := NewManager()
 			original := Info{id: "consumer-1", topic: "old", offset: 17, prefix: "old/", ipcPath: "/old"}
 			if tt.existing {
-				if err := manager.AddConsumer(original.id, original.topic, original.offset, original.prefix, original.ipcPath); err != nil {
-					t.Fatalf("AddConsumer(%+v) during setup error = %v, want nil", original, err)
+				if err := addTestConsumer(manager, original.id, original.topic, original.offset, original.prefix, original.ipcPath); err != nil {
+					t.Fatalf("addConsumer(%+v) during setup error = %v, want nil", original, err)
 				}
 			}
 			if _, _, err := manager.Subscribe(tt.ctx, original.id, "events", nil, "user/", tt.ipcPath); !errors.Is(err, tt.wantErr) {
@@ -232,16 +251,12 @@ func TestManagerSubscribeConcurrentName(t *testing.T) {
 	}
 }
 
-// TestManagerSubscribeSharesConnectionReservation checks both entry points.
-func TestManagerSubscribeSharesConnectionReservation(t *testing.T) {
+// TestManagerSubscribeConcurrentMetadata checks that the winner owns the saved metadata and queue.
+func TestManagerSubscribeConcurrentMetadata(t *testing.T) {
 	oldPath := newTestConsumerQueue(t, "old")
 	newPath := newTestConsumerQueue(t, "new")
 	original := Info{id: "consumer-1", topic: "old", offset: 17, prefix: "old/", ipcPath: oldPath}
 	manager := newTestManager(t, original)
-	candidate := openTestConsumer(t, manager, original.id)
-	if candidate == nil {
-		return
-	}
 	const count = 8
 	start := make(chan struct{})
 	type result struct {
@@ -255,13 +270,12 @@ func TestManagerSubscribeSharesConnectionReservation(t *testing.T) {
 		go func() {
 			defer workers.Done()
 			<-start
+			topic, prefix, path := "old", "old/", oldPath
 			if i%2 == 0 {
-				c, _, err := manager.Subscribe(t.Context(), original.id, "events", nil, "user/", newPath)
-				results <- result{consumer: c, err: err}
-			} else {
-				err := manager.ConnectConsumer(t.Context(), candidate)
-				results <- result{consumer: candidate, err: err}
+				topic, prefix, path = "events", "user/", newPath
 			}
+			c, _, err := manager.Subscribe(t.Context(), original.id, topic, nil, prefix, path)
+			results <- result{consumer: c, err: err}
 		}()
 	}
 	close(start)
@@ -271,14 +285,14 @@ func TestManagerSubscribeSharesConnectionReservation(t *testing.T) {
 	for result := range results {
 		if result.err != nil {
 			if !errors.Is(result.err, ErrAlreadyConnected) {
-				t.Errorf("concurrent subscription or connection for %q error = %v, want %v", original.id, result.err, ErrAlreadyConnected)
+				t.Errorf("concurrent Subscribe(%q) error = %v, want %v", original.id, result.err, ErrAlreadyConnected)
 			}
 			continue
 		}
 		winners++
 		t.Cleanup(func() {
 			if err := manager.DisconnectConsumer(result.consumer); err != nil {
-				t.Errorf("DisconnectConsumer(%q) after concurrent connection error = %v, want nil", original.id, err)
+				t.Errorf("DisconnectConsumer(%q) after concurrent subscription error = %v, want nil", original.id, err)
 			}
 		})
 		stored := openTestConsumer(t, manager, original.id)
@@ -286,17 +300,17 @@ func TestManagerSubscribeSharesConnectionReservation(t *testing.T) {
 			continue
 		}
 		if stored.Info != result.consumer.Info {
-			t.Errorf("metadata after concurrent connections for %q = %+v, want winning metadata %+v", original.id, stored.Info, result.consumer.Info)
+			t.Errorf("metadata after concurrent Subscribe(%q) = %+v, want winning metadata %+v", original.id, stored.Info, result.consumer.Info)
 		}
 		connection := result.consumer.Connection()
 		if connection == nil {
-			t.Errorf("Connection(%q) after winning concurrent connection = nil, want an open connection", original.id)
+			t.Errorf("Connection(%q) after winning subscription = nil, want an open connection", original.id)
 		} else if got := connection.outbound.IPCPath(); got != stored.Info.ipcPath {
 			t.Errorf("connected queue for %q = %q, want %q", original.id, got, stored.Info.ipcPath)
 		}
 	}
 	if winners != 1 {
-		t.Errorf("successful concurrent connections for %q = %d, want 1", original.id, winners)
+		t.Errorf("successful concurrent subscriptions for %q = %d, want 1", original.id, winners)
 	}
 }
 
@@ -333,8 +347,8 @@ func TestManagerGetConsumerWithoutIPC(t *testing.T) {
 	}
 }
 
-// TestManagerConnectPropagatesConnectionError checks queue error propagation.
-func TestManagerConnectPropagatesConnectionError(t *testing.T) {
+// TestManagerSubscribePropagatesConnectionError checks queue error propagation.
+func TestManagerSubscribePropagatesConnectionError(t *testing.T) {
 	tests := []struct {
 		name    string
 		ipcPath string
@@ -354,18 +368,18 @@ func TestManagerConnectPropagatesConnectionError(t *testing.T) {
 			if c == nil {
 				return
 			}
-			if err := manager.ConnectConsumer(context.Background(), c); !errors.Is(err, tt.wantErr) {
-				t.Errorf("ConnectConsumer() for consumer %q with queue %q error = %v, want %v", original.id, tt.ipcPath, err, tt.wantErr)
+			if _, _, err := manager.Subscribe(context.Background(), c.Info.id, c.Info.topic, &c.Info.offset, c.Info.prefix, c.Info.ipcPath); !errors.Is(err, tt.wantErr) {
+				t.Errorf("Subscribe() for consumer %q with queue %q error = %v, want %v", original.id, tt.ipcPath, err, tt.wantErr)
 			}
 			if connection := c.Connection(); connection != nil {
-				t.Errorf("Connection() for consumer %q after failed ConnectConsumer() with queue %q = %p, want nil", original.id, tt.ipcPath, connection)
+				t.Errorf("Connection() for consumer %q after failed Subscribe() with queue %q = %p, want nil", original.id, tt.ipcPath, connection)
 			}
 			stored, exists := manager.consumerTable.Get(original.id)
 			if !exists || stored == nil || *stored != original {
-				t.Errorf("stored metadata for %q after failed ConnectConsumer() with queue %q = %+v, exists = %t, want %+v and true", original.id, tt.ipcPath, stored, exists, original)
+				t.Errorf("stored metadata for %q after failed Subscribe() with queue %q = %+v, exists = %t, want %+v and true", original.id, tt.ipcPath, stored, exists, original)
 			}
 			if got := manager.activeConsumers.Len(); got != 0 {
-				t.Errorf("active connections after failed ConnectConsumer() for %q with queue %q = %d, want 0", original.id, tt.ipcPath, got)
+				t.Errorf("active connections after failed Subscribe() for %q with queue %q = %d, want 0", original.id, tt.ipcPath, got)
 			}
 		})
 	}
@@ -383,16 +397,13 @@ func TestManagerUninitialized(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			consumerID := id.ID("consumer-1")
-			if err := tt.manager.AddConsumer(consumerID, "events", 7, "events/", "/consumer-1"); !errors.Is(err, ErrManagerUninitialized) {
-				t.Errorf("AddConsumer(%q, %q, 7, %q, %q) on %s error = %v, want %v", consumerID, "events", "events/", "/consumer-1", tt.name, err, ErrManagerUninitialized)
+			if c, previous, err := tt.manager.Subscribe(t.Context(), consumerID, "events", nil, "events/", "/consumer-1"); c != nil || previous != nil || !errors.Is(err, ErrManagerUninitialized) {
+				t.Errorf("Subscribe(%q) on %s = %+v, %+v, %v, want nil, nil and %v", consumerID, tt.name, c, previous, err, ErrManagerUninitialized)
 			}
 			if c, err := tt.manager.GetConsumer(consumerID); c != nil || !errors.Is(err, ErrManagerUninitialized) {
 				t.Errorf("GetConsumer(%q) on %s = %+v, error = %v, want nil and %v", consumerID, tt.name, c, err, ErrManagerUninitialized)
 			}
 			c := newConsumer(newInfo(consumerID, "events", 7, "events/", "/consumer-1"))
-			if err := tt.manager.ConnectConsumer(context.Background(), c); !errors.Is(err, ErrManagerUninitialized) {
-				t.Errorf("ConnectConsumer(%q) on %s error = %v, want %v", consumerID, tt.name, err, ErrManagerUninitialized)
-			}
 			if err := tt.manager.DisconnectConsumer(c); !errors.Is(err, ErrManagerUninitialized) {
 				t.Errorf("DisconnectConsumer(%q) on %s error = %v, want %v", consumerID, tt.name, err, ErrManagerUninitialized)
 			}
@@ -409,9 +420,6 @@ func TestManagerUninitialized(t *testing.T) {
 			}
 			if err := tt.manager.RemoveConsumer(consumerID); !errors.Is(err, ErrManagerUninitialized) {
 				t.Errorf("RemoveConsumer(%q) on %s error = %v, want %v", consumerID, tt.name, err, ErrManagerUninitialized)
-			}
-			if got := tt.manager.Len(); got != 0 {
-				t.Errorf("Len() on %s = %d, want 0", tt.name, got)
 			}
 		})
 	}
@@ -433,17 +441,17 @@ func TestManagerLifecycle(t *testing.T) {
 			if err := manager.validate(); err != nil {
 				return
 			}
-			if got := manager.Len(); got != 0 {
+			if got := storedTestConsumerCount(manager); got != 0 {
 				t.Errorf("Len() on a new manager with target size %d = %d, want 0", tt.count, got)
 			}
 			for i := 0; i < tt.count; i++ {
 				consumerID := id.ID(fmt.Sprintf("consumer-%d", i))
-				if err := manager.AddConsumer(consumerID, "events", uint32(i), "events/", "/consumer-tests"); err != nil {
-					t.Errorf("AddConsumer(%q, %q, %d, %q, %q) of %d consumers error = %v, want nil", consumerID, "events", i, "events/", "/consumer-tests", tt.count, err)
+				if err := addTestConsumer(manager, consumerID, "events", uint32(i), "events/", "/consumer-tests"); err != nil {
+					t.Errorf("addConsumer(%q, %q, %d, %q, %q) of %d consumers error = %v, want nil", consumerID, "events", i, "events/", "/consumer-tests", tt.count, err)
 					return
 				}
 			}
-			if got := manager.Len(); got != uint64(tt.count) {
+			if got := storedTestConsumerCount(manager); got != uint64(tt.count) {
 				t.Errorf("Len() after adding %d consumers = %d, want %d", tt.count, got, tt.count)
 			}
 			for i := 0; i < tt.count; i++ {
@@ -452,7 +460,7 @@ func TestManagerLifecycle(t *testing.T) {
 					t.Errorf("RemoveConsumer(%q) of %d consumers error = %v, want nil", consumerID, tt.count, err)
 					return
 				}
-				if got, want := manager.Len(), uint64(tt.count-i-1); got != want {
+				if got, want := storedTestConsumerCount(manager), uint64(tt.count-i-1); got != want {
 					t.Errorf("Len() after removing %q from %d consumers = %d, want %d", consumerID, tt.count, got, want)
 				}
 			}
@@ -488,16 +496,16 @@ func TestManagerRejectsAdd(t *testing.T) {
 			if err := manager.validate(); err != nil {
 				return
 			}
-			err := manager.AddConsumer(tt.info.id, tt.info.topic, tt.info.offset, tt.info.prefix, tt.info.ipcPath)
+			err := addTestConsumer(manager, tt.info.id, tt.info.topic, tt.info.offset, tt.info.prefix, tt.info.ipcPath)
 			if !errors.Is(err, tt.wantErr) {
-				t.Errorf("AddConsumer(%+v) error = %v, want %v", tt.info, err, tt.wantErr)
+				t.Errorf("addConsumer(%+v) error = %v, want %v", tt.info, err, tt.wantErr)
 			}
-			if got := manager.Len(); got != 1 {
-				t.Errorf("Len() after rejecting AddConsumer(%+v) = %d, want 1", tt.info, got)
+			if got := storedTestConsumerCount(manager); got != 1 {
+				t.Errorf("Len() after rejecting addConsumer(%+v) = %d, want 1", tt.info, got)
 			}
 			stored := openTestConsumer(t, manager, original.id)
 			if stored != nil && stored.Info != original {
-				t.Errorf("GetConsumer(%q).Info after rejecting AddConsumer(%+v) = %+v, want %+v", original.id, tt.info, stored.Info, original)
+				t.Errorf("GetConsumer(%q).Info after rejecting addConsumer(%+v) = %+v, want %+v", original.id, tt.info, stored.Info, original)
 			}
 		})
 	}
@@ -536,7 +544,7 @@ func TestManagerNotFound(t *testing.T) {
 			if err := manager.RemoveConsumer(consumerID); !errors.Is(err, ErrNotFound) {
 				t.Errorf("RemoveConsumer(%q) with %d stored consumers error = %v, want %v", consumerID, len(tt.infos), err, ErrNotFound)
 			}
-			if got := manager.Len(); got != uint64(len(tt.infos)) {
+			if got := storedTestConsumerCount(manager); got != uint64(len(tt.infos)) {
 				t.Errorf("Len() after missing lookup and removal of %q = %d, want %d", consumerID, got, len(tt.infos))
 			}
 		})
@@ -835,8 +843,8 @@ func TestManagerConcurrentSubscriptionUpdates(t *testing.T) {
 	}
 }
 
-// TestManagerConnectUsesCurrentIPCPath checks opening from stale metadata.
-func TestManagerConnectUsesCurrentIPCPath(t *testing.T) {
+// TestManagerSubscribeUsesUpdatedMetadata checks that a new connection uses current metadata.
+func TestManagerSubscribeUsesUpdatedMetadata(t *testing.T) {
 	tests := []struct {
 		name      string
 		reconnect bool
@@ -848,24 +856,18 @@ func TestManagerConnectUsesCurrentIPCPath(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			oldPath := newTestConsumerQueue(t, "old")
 			newPath := newTestConsumerQueue(t, "new")
-			if oldPath == "" || newPath == "" {
-				return
-			}
 			original := Info{id: "consumer-1", topic: "events", offset: 7, prefix: "old/", ipcPath: oldPath}
 			manager := newTestManager(t, original)
-			if err := manager.validate(); err != nil {
-				return
-			}
-			c := openTestConsumer(t, manager, original.id)
-			if err := c.Validate(); err != nil {
+			snapshot := openTestConsumer(t, manager, original.id)
+			if snapshot == nil {
 				return
 			}
 			if tt.reconnect {
-				if err := manager.ConnectConsumer(context.Background(), c); err != nil {
-					t.Errorf("ConnectConsumer(%q) before updating subscription error = %v, want nil", original.id, err)
+				previous := connectTestConsumer(t, manager, original.id)
+				if previous == nil {
 					return
 				}
-				if err := manager.DisconnectConsumer(c); err != nil {
+				if err := manager.DisconnectConsumer(previous); err != nil {
 					t.Errorf("DisconnectConsumer(%q) before updating subscription error = %v, want nil", original.id, err)
 					return
 				}
@@ -875,15 +877,16 @@ func TestManagerConnectUsesCurrentIPCPath(t *testing.T) {
 				t.Errorf("UpdateInfo(%q, %q, nil, %q, %q) error = %v, want nil", original.id, topic, prefix, newPath, err)
 				return
 			}
-			if err := manager.ConnectConsumer(context.Background(), c); err != nil {
-				t.Errorf("ConnectConsumer(%q) with old path %q and current path %q error = %v, want nil", original.id, oldPath, newPath, err)
+			c := connectTestConsumer(t, manager, original.id)
+			if c == nil {
 				return
 			}
 			if got := c.Connection().outbound.IPCPath(); got != newPath {
-				t.Errorf("ConnectConsumer(%q) opened queue %q, want current queue %q", original.id, got, newPath)
+				t.Errorf("Subscribe(%q) opened queue %q, want %q", original.id, got, newPath)
 			}
-			if c.Info != original {
-				t.Errorf("consumer %q metadata after connecting to %q = %+v, want original snapshot %+v", original.id, newPath, c.Info, original)
+			want := Info{id: original.id, topic: topic, offset: original.offset, prefix: prefix, ipcPath: newPath}
+			if c.Info != want || snapshot.Info != original {
+				t.Errorf("metadata after Subscribe(%q) = %+v, old snapshot %+v, want %+v and %+v", original.id, c.Info, snapshot.Info, want, original)
 			}
 		})
 	}
@@ -1000,96 +1003,29 @@ func TestManagerGetConsumerCopies(t *testing.T) {
 	}
 }
 
-// TestManagerConnectRejectsDuplicateID checks duplicate connection rejection.
-func TestManagerConnectRejectsDuplicateID(t *testing.T) {
-	tests := []struct {
-		name     string
-		sameCopy bool
-	}{
-		{name: "same consumer", sameCopy: true},
-		{name: "another metadata copy"},
+// TestManagerSubscribeRetriesAfterQueueAppears checks retry after connection failure.
+func TestManagerSubscribeRetriesAfterQueueAppears(t *testing.T) {
+	ipcPath := fmt.Sprintf("/consumer.%s.%d.", strings.ReplaceAll(t.Name(), "/", "."), os.Getpid())
+	original := Info{id: "consumer-1", topic: "events", ipcPath: ipcPath}
+	manager := newTestManager(t, original)
+	if c, previous, err := manager.Subscribe(t.Context(), original.id, original.topic, nil, original.prefix, ipcPath); c != nil || previous != nil || !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("Subscribe(%q) with missing queue = %+v, %+v, %v, want nil, nil and %v", original.id, c, previous, err, os.ErrNotExist)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ipcPath := newTestConsumerQueue(t)
-			if ipcPath == "" {
-				return
-			}
-			original := Info{id: "consumer-1", topic: "events", ipcPath: ipcPath}
-			manager := newTestManager(t, original)
-			if err := manager.validate(); err != nil {
-				return
-			}
-			first := connectTestConsumer(t, manager, original.id)
-			if first == nil {
-				return
-			}
-			connection := first.Connection()
-			second := first
-			if !tt.sameCopy {
-				second = openTestConsumer(t, manager, original.id)
-				if second == nil {
-					return
-				}
-			}
-			if err := manager.ConnectConsumer(context.Background(), second); !errors.Is(err, ErrAlreadyConnected) {
-				t.Errorf("ConnectConsumer() for %s with active ID %q error = %v, want %v", tt.name, original.id, err, ErrAlreadyConnected)
-			}
-			if got := first.Connection(); got != connection {
-				t.Errorf("Connection() for active ID %q after rejected ConnectConsumer() = %p, want %p", original.id, got, connection)
-			}
-			if !tt.sameCopy && second.Connection() != nil {
-				t.Errorf("Connection() for another copy of active ID %q after rejected ConnectConsumer() = %p, want nil", original.id, second.Connection())
-			}
-		})
+	if got := newTestConsumerQueue(t); got != ipcPath {
+		t.Errorf("newTestConsumerQueue() = %q, want %q", got, ipcPath)
+		return
+	}
+	c := connectTestConsumer(t, manager, original.id)
+	if c == nil {
+		return
+	}
+	if c.Info != original {
+		t.Errorf("Subscribe(%q) after queue creation metadata = %+v, want %+v", original.id, c.Info, original)
 	}
 }
 
-// TestManagerConnectRetriesAfterQueueAppears checks retry after failure.
-func TestManagerConnectRetriesAfterQueueAppears(t *testing.T) {
-	tests := []struct {
-		name     string
-		sameCopy bool
-	}{
-		{name: "same consumer", sameCopy: true},
-		{name: "another metadata copy"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ipcPath := fmt.Sprintf("/consumer.%s.%d.", strings.ReplaceAll(t.Name(), "/", "."), os.Getpid())
-			original := Info{id: "consumer-1", topic: "events", ipcPath: ipcPath}
-			manager := newTestManager(t, original)
-			if err := manager.validate(); err != nil {
-				return
-			}
-			first := openTestConsumer(t, manager, original.id)
-			if first == nil {
-				return
-			}
-			if err := manager.ConnectConsumer(context.Background(), first); !errors.Is(err, os.ErrNotExist) {
-				t.Errorf("ConnectConsumer() for consumer %q with missing queue %q error = %v, want %v", original.id, ipcPath, err, os.ErrNotExist)
-				return
-			}
-			if got := newTestConsumerQueue(t); got != ipcPath {
-				t.Errorf("newTestConsumerQueue() = %q, want %q for consumer %q", got, ipcPath, original.id)
-				return
-			}
-			second := first
-			if !tt.sameCopy {
-				second = openTestConsumer(t, manager, original.id)
-				if second == nil {
-					return
-				}
-			}
-			if err := manager.ConnectConsumer(context.Background(), second); err != nil {
-				t.Errorf("ConnectConsumer() for %s of ID %q after creating queue %q error = %v, want nil", tt.name, original.id, ipcPath, err)
-			}
-		})
-	}
-}
-
-// TestManagerConnectRejectsCanceledContext checks reservation cleanup after cancellation.
-func TestManagerConnectRejectsCanceledContext(t *testing.T) {
+// TestManagerSubscribeRejectsCanceledContext checks reservation cleanup after cancellation.
+func TestManagerSubscribeRejectsCanceledContext(t *testing.T) {
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 	expiredCtx, cancelExpired := context.WithDeadline(context.Background(), time.Unix(0, 0))
@@ -1117,24 +1053,24 @@ func TestManagerConnectRejectsCanceledContext(t *testing.T) {
 			if err := c.Validate(); err != nil {
 				return
 			}
-			if err := manager.ConnectConsumer(tt.ctx, c); !errors.Is(err, tt.wantErr) {
-				t.Errorf("ConnectConsumer(%s context, %q) error = %v, want %v", tt.name, original.id, err, tt.wantErr)
+			if _, _, err := manager.Subscribe(tt.ctx, c.Info.id, c.Info.topic, &c.Info.offset, c.Info.prefix, c.Info.ipcPath); !errors.Is(err, tt.wantErr) {
+				t.Errorf("Subscribe(%s context, %q) error = %v, want %v", tt.name, original.id, err, tt.wantErr)
 			}
 			if got := c.Connection(); got != nil {
 				t.Errorf("Connection() for %q after rejected %s context = %p, want nil", original.id, tt.name, got)
 			}
 			if got := manager.activeConsumers.Len(); got != 0 {
-				t.Errorf("active connection count after ConnectConsumer(%s context, %q) = %d, want 0", tt.name, original.id, got)
+				t.Errorf("active connection count after Subscribe(%s context, %q) = %d, want 0", tt.name, original.id, got)
 			}
-			if err := manager.ConnectConsumer(context.Background(), c); err != nil {
-				t.Errorf("ConnectConsumer(ctx, %q) after rejected %s context error = %v, want nil", original.id, tt.name, err)
+			if connected := connectTestConsumer(t, manager, original.id); connected == nil {
+				return
 			}
 		})
 	}
 }
 
-// TestManagerConnectUsesContext checks cancellation through the manager API.
-func TestManagerConnectUsesContext(t *testing.T) {
+// TestManagerSubscribeUsesContext checks cancellation through the manager API.
+func TestManagerSubscribeUsesContext(t *testing.T) {
 	ipcPath := newTestConsumerQueue(t)
 	if ipcPath == "" {
 		return
@@ -1150,10 +1086,16 @@ func TestManagerConnectUsesContext(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	if err := manager.ConnectConsumer(ctx, c); err != nil {
-		t.Errorf("ConnectConsumer(ctx, %q) error = %v, want nil", original.id, err)
+	c, _, err := manager.Subscribe(ctx, original.id, original.topic, nil, original.prefix, original.ipcPath)
+	if err != nil {
+		t.Errorf("Subscribe(ctx, %q) error = %v, want nil", original.id, err)
 		return
 	}
+	t.Cleanup(func() {
+		if err := manager.DisconnectConsumer(c); err != nil {
+			t.Errorf("DisconnectConsumer(%q) error = %v, want nil", original.id, err)
+		}
+	})
 	cancel()
 	select {
 	case <-c.Connection().Done():
@@ -1165,66 +1107,61 @@ func TestManagerConnectUsesContext(t *testing.T) {
 	}
 }
 
-// TestManagerConnectRejectsRemovedConsumer checks connection after removal.
-func TestManagerConnectRejectsRemovedConsumer(t *testing.T) {
+// TestManagerSubscribeRecreatesRemovedConsumer checks that removed metadata is not resumed.
+func TestManagerSubscribeRecreatesRemovedConsumer(t *testing.T) {
 	ipcPath := newTestConsumerQueue(t)
-	if ipcPath == "" {
-		return
-	}
-	original := Info{id: "consumer-1", topic: "events", ipcPath: ipcPath}
+	original := Info{id: "consumer-1", topic: "events", offset: 17, prefix: "old/", ipcPath: ipcPath}
 	manager := newTestManager(t, original)
-	if err := manager.validate(); err != nil {
-		return
-	}
-	c := openTestConsumer(t, manager, original.id)
-	if c == nil {
-		return
-	}
 	if err := manager.RemoveConsumer(original.id); err != nil {
-		t.Errorf("RemoveConsumer(%q) error = %v, want nil", original.id, err)
-		return
+		t.Fatalf("RemoveConsumer(%q) error = %v, want nil", original.id, err)
 	}
-	if err := manager.ConnectConsumer(context.Background(), c); !errors.Is(err, ErrNotFound) {
-		t.Errorf("ConnectConsumer() for removed consumer %q error = %v, want %v", original.id, err, ErrNotFound)
+	c, previous, err := manager.Subscribe(t.Context(), original.id, "other", nil, "new/", ipcPath)
+	if err != nil {
+		t.Fatalf("Subscribe(%q) after removal error = %v, want nil", original.id, err)
+	}
+	t.Cleanup(func() {
+		if err := manager.DisconnectConsumer(c); err != nil {
+			t.Errorf("DisconnectConsumer(%q) error = %v, want nil", original.id, err)
+		}
+	})
+	want := Info{id: original.id, topic: "other", prefix: "new/", ipcPath: ipcPath}
+	if c.Info != want || previous != nil {
+		t.Errorf("Subscribe(%q) after removal metadata = %+v, previous %+v, want %+v and nil", original.id, c.Info, previous, want)
 	}
 }
 
-// TestManagerConnectRejectsReaddedActiveID checks ID reservation after replacement.
-func TestManagerConnectRejectsReaddedActiveID(t *testing.T) {
+// TestManagerSubscribeRejectsRemovedActiveID checks that metadata removal does not release a connection.
+func TestManagerSubscribeRejectsRemovedActiveID(t *testing.T) {
 	ipcPath := newTestConsumerQueue(t)
-	if ipcPath == "" {
-		return
-	}
 	original := Info{id: "consumer-1", topic: "events", ipcPath: ipcPath}
 	manager := newTestManager(t, original)
-	if err := manager.validate(); err != nil {
-		return
-	}
 	first := connectTestConsumer(t, manager, original.id)
 	if first == nil {
 		return
 	}
 	if err := manager.RemoveConsumer(original.id); err != nil {
-		t.Errorf("RemoveConsumer(%q) with an active connection error = %v, want nil", original.id, err)
-		return
+		t.Fatalf("RemoveConsumer(%q) while active error = %v, want nil", original.id, err)
 	}
-	if err := manager.AddConsumer(original.id, "other-topic", 11, "new/", ipcPath); err != nil {
-		t.Errorf("AddConsumer(%q, %q, 11, %q, %q) with an old active connection error = %v, want nil", original.id, "other-topic", "new/", ipcPath, err)
-		return
+	if _, _, err := manager.Subscribe(t.Context(), original.id, "other-topic", nil, "new/", ipcPath); !errors.Is(err, ErrAlreadyConnected) {
+		t.Errorf("Subscribe(%q) with removed metadata and active connection error = %v, want %v", original.id, err, ErrAlreadyConnected)
 	}
-	second := openTestConsumer(t, manager, original.id)
-	if second == nil {
-		return
-	}
-	if err := manager.ConnectConsumer(context.Background(), second); !errors.Is(err, ErrAlreadyConnected) {
-		t.Errorf("ConnectConsumer() for readded ID %q with an old active connection error = %v, want %v", original.id, err, ErrAlreadyConnected)
+	if _, err := manager.GetConsumer(original.id); !errors.Is(err, ErrNotFound) {
+		t.Errorf("GetConsumer(%q) after rejected subscription error = %v, want %v", original.id, err, ErrNotFound)
 	}
 	if err := manager.DisconnectConsumer(first); err != nil {
-		t.Errorf("DisconnectConsumer() for old connection of readded ID %q error = %v, want nil", original.id, err)
-		return
+		t.Fatalf("DisconnectConsumer(%q) after metadata removal error = %v, want nil", original.id, err)
 	}
-	if err := manager.ConnectConsumer(context.Background(), second); err != nil {
-		t.Errorf("ConnectConsumer() for readded ID %q after old connection disconnected error = %v, want nil", original.id, err)
+	c, previous, err := manager.Subscribe(t.Context(), original.id, "other-topic", nil, "new/", ipcPath)
+	if err != nil {
+		t.Fatalf("Subscribe(%q) after disconnect error = %v, want nil", original.id, err)
+	}
+	t.Cleanup(func() {
+		if err := manager.DisconnectConsumer(c); err != nil {
+			t.Errorf("DisconnectConsumer(%q) error = %v, want nil", original.id, err)
+		}
+	})
+	if previous != nil || c.Info.topic != "other-topic" || c.Info.offset != 0 {
+		t.Errorf("Subscribe(%q) after disconnect metadata = %+v, previous %+v, want other-topic, offset 0 and nil", original.id, c.Info, previous)
 	}
 }
 
@@ -1260,8 +1197,8 @@ func TestManagerDisconnectKeepsOtherConnection(t *testing.T) {
 		t.Errorf("second connection's Done() after DisconnectConsumer(%q) for first copy is closed, want open", original.id)
 	default:
 	}
-	if err := manager.ConnectConsumer(context.Background(), first); !errors.Is(err, ErrAlreadyConnected) {
-		t.Errorf("ConnectConsumer() for first copy of %q while second copy is active error = %v, want %v", original.id, err, ErrAlreadyConnected)
+	if _, _, err := manager.Subscribe(context.Background(), first.Info.id, first.Info.topic, &first.Info.offset, first.Info.prefix, first.Info.ipcPath); !errors.Is(err, ErrAlreadyConnected) {
+		t.Errorf("Subscribe() for first copy of %q while second copy is active error = %v, want %v", original.id, err, ErrAlreadyConnected)
 	}
 }
 
@@ -1288,8 +1225,8 @@ func TestManagerConnectionLifecycle(t *testing.T) {
 			consumers := make([]*Consumer, tt.count)
 			for i := range consumers {
 				consumerID := id.ID(fmt.Sprintf("consumer-%d", i))
-				if err := manager.AddConsumer(consumerID, "events", 0, "events/", ipcPath); err != nil {
-					t.Errorf("AddConsumer(%q, %q, 0, %q, %q) of %d consumers error = %v, want nil", consumerID, "events", "events/", ipcPath, tt.count, err)
+				if err := addTestConsumer(manager, consumerID, "events", 0, "events/", ipcPath); err != nil {
+					t.Errorf("addConsumer(%q, %q, 0, %q, %q) of %d consumers error = %v, want nil", consumerID, "events", "events/", ipcPath, tt.count, err)
 					return
 				}
 				consumers[i] = connectTestConsumer(t, manager, consumerID)
@@ -1313,34 +1250,22 @@ func TestManagerConnectionLifecycle(t *testing.T) {
 	}
 }
 
-// TestManagerConcurrentConnect checks exclusive connection ownership.
-func TestManagerConcurrentConnect(t *testing.T) {
+// TestManagerConcurrentSubscribeExistingName checks exclusive ownership when resuming metadata.
+func TestManagerConcurrentSubscribeExistingName(t *testing.T) {
 	ipcPath := newTestConsumerQueue(t)
-	if ipcPath == "" {
-		return
-	}
 	original := Info{id: "consumer-1", topic: "events", ipcPath: ipcPath}
 	manager := newTestManager(t, original)
-	if err := manager.validate(); err != nil {
-		return
-	}
 	const count = 32
 	consumers := make([]*Consumer, count)
-	for i := range consumers {
-		consumers[i] = openTestConsumer(t, manager, original.id)
-		if consumers[i] == nil {
-			return
-		}
-	}
-	start := make(chan struct{})
 	errorsByCopy := make([]error, count)
+	start := make(chan struct{})
 	var group sync.WaitGroup
-	for i, c := range consumers {
+	for i := range count {
 		group.Add(1)
 		go func() {
 			defer group.Done()
 			<-start
-			errorsByCopy[i] = manager.ConnectConsumer(context.Background(), c)
+			consumers[i], _, errorsByCopy[i] = manager.Subscribe(t.Context(), original.id, original.topic, nil, original.prefix, ipcPath)
 		}()
 	}
 	close(start)
@@ -1349,12 +1274,15 @@ func TestManagerConcurrentConnect(t *testing.T) {
 	for i, err := range errorsByCopy {
 		if err == nil {
 			connected++
+			if err := manager.DisconnectConsumer(consumers[i]); err != nil {
+				t.Errorf("DisconnectConsumer(winner %d) error = %v, want nil", i, err)
+			}
 		} else if !errors.Is(err, ErrAlreadyConnected) {
-			t.Errorf("concurrent ConnectConsumer() for copy %d of %q error = %v, want nil or %v", i, original.id, err, ErrAlreadyConnected)
+			t.Errorf("concurrent Subscribe(%q), attempt %d error = %v, want nil or %v", original.id, i, err, ErrAlreadyConnected)
 		}
 	}
 	if connected != 1 {
-		t.Errorf("concurrent ConnectConsumer() for %d copies of %q connected %d consumers, want 1", count, original.id, connected)
+		t.Errorf("concurrent Subscribe(%q) with %d attempts connected %d consumers, want 1", original.id, count, connected)
 	}
 }
 
@@ -1399,8 +1327,8 @@ func TestManagerRemoveKeepsConnection(t *testing.T) {
 	if replacementIPCPath == "" {
 		return
 	}
-	if err := manager.AddConsumer(original.id, "other-topic", 11, "new/", replacementIPCPath); err != nil {
-		t.Errorf("AddConsumer(%q, %q, 11, %q, %q) after removal error = %v, want nil", original.id, "other-topic", "new/", replacementIPCPath, err)
+	if err := addTestConsumer(manager, original.id, "other-topic", 11, "new/", replacementIPCPath); err != nil {
+		t.Errorf("addConsumer(%q, %q, 11, %q, %q) after removal error = %v, want nil", original.id, "other-topic", "new/", replacementIPCPath, err)
 		return
 	}
 	replacement := connectTestConsumer(t, manager, original.id)
@@ -1437,8 +1365,8 @@ func TestManagerConcurrent(t *testing.T) {
 			for i := 0; i < iterations; i++ {
 				consumerID := id.ID(fmt.Sprintf("consumer-%d-%d", worker, i))
 				want := Info{id: consumerID, topic: fmt.Sprintf("topic-%d", worker), offset: uint32(i), prefix: "events/", ipcPath: ipcPath}
-				if err := manager.AddConsumer(want.id, want.topic, want.offset, want.prefix, want.ipcPath); err != nil {
-					t.Errorf("concurrent AddConsumer(%+v) error = %v, want nil", want, err)
+				if err := addTestConsumer(manager, want.id, want.topic, want.offset, want.prefix, want.ipcPath); err != nil {
+					t.Errorf("concurrent addConsumer(%+v) error = %v, want nil", want, err)
 					return
 				}
 				c := openTestConsumer(t, manager, consumerID)
@@ -1448,7 +1376,7 @@ func TestManagerConcurrent(t *testing.T) {
 				if c.Info != want {
 					t.Errorf("concurrent GetConsumer(%q).Info = %+v, want %+v", consumerID, c.Info, want)
 				}
-				if got := manager.Len(); got == 0 {
+				if got := storedTestConsumerCount(manager); got == 0 {
 					t.Errorf("concurrent Len() while consumer %q is present = %d, want at least 1", consumerID, got)
 				}
 				if err := manager.RemoveConsumer(consumerID); err != nil {
@@ -1460,7 +1388,7 @@ func TestManagerConcurrent(t *testing.T) {
 	}
 	close(start)
 	group.Wait()
-	if got := manager.Len(); got != 0 {
+	if got := storedTestConsumerCount(manager); got != 0 {
 		t.Errorf("Len() after %d goroutines each completed %d add/get/remove sequences = %d, want 0", goroutines, iterations, got)
 	}
 }
@@ -1552,25 +1480,25 @@ func TestManagerDisconnectAtFunctionReturn(t *testing.T) {
 	}
 }
 
-// TestManagerConnectRejectsInvalidConsumer checks invalid consumers.
-func TestManagerConnectRejectsInvalidConsumer(t *testing.T) {
-	manager := NewManager()
+// TestManagerSubscribeRejectsInvalidIDs checks validation before changing state.
+func TestManagerSubscribeRejectsInvalidIDs(t *testing.T) {
 	tests := []struct {
-		name     string
-		consumer *Consumer
-		wantErr  error
+		name       string
+		consumerID id.ID
 	}{
-		{name: "nil receiver", wantErr: ErrUninitialized},
-		{name: "zero value", consumer: &Consumer{}, wantErr: id.ErrInvalidID},
-		{name: "invalid ID", consumer: &Consumer{Info: Info{id: "invalid/id"}}, wantErr: id.ErrInvalidID},
+		{name: "empty"},
+		{name: "invalid", consumerID: "invalid/id"},
+		{name: "too long", consumerID: id.ID(strings.Repeat("a", 33))},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if err := manager.ConnectConsumer(context.Background(), tt.consumer); !errors.Is(err, tt.wantErr) {
-				t.Errorf("ConnectConsumer() for %s error = %v, want %v", tt.name, err, tt.wantErr)
+			manager := NewManager()
+			c, previous, err := manager.Subscribe(t.Context(), tt.consumerID, "events", nil, "", "/unused")
+			if c != nil || previous != nil || !errors.Is(err, id.ErrInvalidID) {
+				t.Errorf("Subscribe(%q) = %+v, %+v, %v, want nil, nil and %v", tt.consumerID, c, previous, err, id.ErrInvalidID)
 			}
-			if connection := tt.consumer.Connection(); connection != nil {
-				t.Errorf("Connection() for %s after failed ConnectConsumer() = %p, want nil", tt.name, connection)
+			if manager.consumerTable.Len() != 0 || manager.activeConsumers.Len() != 0 {
+				t.Errorf("Subscribe(%q) stored %d consumers and %d connections, want 0 and 0", tt.consumerID, manager.consumerTable.Len(), manager.activeConsumers.Len())
 			}
 		})
 	}
@@ -1633,8 +1561,8 @@ func TestManagerReconnect(t *testing.T) {
 	if stored := openTestConsumer(t, manager, original.id); stored != nil && stored.Info != original {
 		t.Errorf("GetConsumer(%q).Info after DisconnectConsumer() = %+v, want %+v", original.id, stored.Info, original)
 	}
-	if err := manager.ConnectConsumer(context.Background(), c); err != nil {
-		t.Errorf("ConnectConsumer() for consumer %q after DisconnectConsumer() error = %v, want nil", original.id, err)
+	c = connectTestConsumer(t, manager, original.id)
+	if c == nil {
 		return
 	}
 	second := c.Connection()
@@ -1651,7 +1579,7 @@ func TestManagerReconnect(t *testing.T) {
 	default:
 	}
 	if second == first || second.outbound == first.outbound || second.MessageChan == first.MessageChan || second.AcknowledgedChan == first.AcknowledgedChan {
-		t.Errorf("ConnectConsumer() for consumer %q after DisconnectConsumer() reused resources from %p in %p, want fresh connection resources", original.id, first, second)
+		t.Errorf("Subscribe() for consumer %q after DisconnectConsumer() reused resources from %p in %p, want fresh connection resources", original.id, first, second)
 	}
 	if c.Info != original {
 		t.Errorf("Info after reconnecting consumer %q = %+v, want %+v", original.id, c.Info, original)
@@ -1712,7 +1640,7 @@ func TestManagerConcurrentLifecycle(t *testing.T) {
 	if err := manager.validate(); err != nil {
 		return
 	}
-	c := openTestConsumer(t, manager, original.id)
+	c := connectTestConsumer(t, manager, original.id)
 	if c == nil {
 		return
 	}
@@ -1721,7 +1649,13 @@ func TestManagerConcurrentLifecycle(t *testing.T) {
 		name string
 		run  func() error
 	}{
-		{name: "ConnectConsumer", run: func() error { return manager.ConnectConsumer(context.Background(), c) }},
+		{name: "Subscribe", run: func() error {
+			connected, _, err := manager.Subscribe(t.Context(), original.id, original.topic, nil, original.prefix, original.ipcPath)
+			if err != nil {
+				return err
+			}
+			return manager.DisconnectConsumer(connected)
+		}},
 		{name: "DisconnectConsumer", run: func() error { return manager.DisconnectConsumer(c) }},
 		{name: "Connection", run: func() error {
 			c.Connection()
@@ -1736,8 +1670,8 @@ func TestManagerConcurrentLifecycle(t *testing.T) {
 			defer group.Done()
 			<-start
 			for i := 0; i < iterations; i++ {
-				if err := operation.run(); err != nil && !(operation.name == "ConnectConsumer" && errors.Is(err, ErrAlreadyConnected)) {
-					t.Errorf("concurrent %s() call %d for consumer %q error = %v, want nil or %v for ConnectConsumer", operation.name, i+1, original.id, err, ErrAlreadyConnected)
+				if err := operation.run(); err != nil && !(operation.name == "Subscribe" && errors.Is(err, ErrAlreadyConnected)) {
+					t.Errorf("concurrent %s() call %d for consumer %q error = %v, want nil or %v for Subscribe", operation.name, i+1, original.id, err, ErrAlreadyConnected)
 				}
 			}
 		}()
@@ -1747,8 +1681,8 @@ func TestManagerConcurrentLifecycle(t *testing.T) {
 	if err := manager.DisconnectConsumer(c); err != nil {
 		t.Errorf("DisconnectConsumer() after concurrent lifecycle calls for consumer %q error = %v, want nil", original.id, err)
 	}
-	if err := manager.ConnectConsumer(context.Background(), c); err != nil {
-		t.Errorf("ConnectConsumer() after concurrent lifecycle calls for consumer %q error = %v, want nil", original.id, err)
+	if connected := connectTestConsumer(t, manager, original.id); connected == nil {
+		return
 	}
 }
 
@@ -1758,7 +1692,6 @@ func TestManagerRejectsForeignConsumer(t *testing.T) {
 		name string
 		run  func(*Manager, *Consumer) error
 	}{
-		{name: "ConnectConsumer", run: func(m *Manager, c *Consumer) error { return m.ConnectConsumer(context.Background(), c) }},
 		{name: "DisconnectConsumer", run: (*Manager).DisconnectConsumer},
 	}
 	for _, tt := range tests {
@@ -1938,15 +1871,16 @@ func TestManagerDisconnectWaitsForSend(t *testing.T) {
 			group.Add(1)
 			go func() {
 				defer group.Done()
-				attempt <- manager.ConnectConsumer(context.Background(), second)
+				_, _, err := manager.Subscribe(t.Context(), original.id, original.topic, nil, original.prefix, original.ipcPath)
+				attempt <- err
 			}()
 			select {
 			case err := <-attempt:
 				if !errors.Is(err, ErrAlreadyConnected) {
-					t.Errorf("ConnectConsumer(%q) while %s was active error = %v, want %v", original.id, tt.name, err, ErrAlreadyConnected)
+					t.Errorf("Subscribe(%q) while %s was active error = %v, want %v", original.id, tt.name, err, ErrAlreadyConnected)
 				}
 			case <-limitCtx.Done():
-				t.Errorf("ConnectConsumer(%q) blocked during %s, want %v", original.id, tt.name, ErrAlreadyConnected)
+				t.Errorf("Subscribe(%q) blocked during %s, want %v", original.id, tt.name, ErrAlreadyConnected)
 				return
 			}
 			unblock()
@@ -1958,8 +1892,8 @@ func TestManagerDisconnectWaitsForSend(t *testing.T) {
 			if closeErr != nil {
 				t.Errorf("DisconnectConsumer(%q) after %s completed error = %v, want nil", original.id, tt.name, closeErr)
 			}
-			if err := manager.ConnectConsumer(context.Background(), second); err != nil {
-				t.Errorf("ConnectConsumer(%q) after %s completed error = %v, want nil", original.id, tt.name, err)
+			if connected := connectTestConsumer(t, manager, original.id); connected == nil {
+				return
 			}
 			if err := tt.send(connection, context.Background(), protocol.Data{}); !errors.Is(err, context.Canceled) {
 				t.Errorf("%s() on old connection for %q after reconnecting error = %v, want %v", tt.name, original.id, err, context.Canceled)
