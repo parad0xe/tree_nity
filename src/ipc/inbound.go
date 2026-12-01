@@ -26,6 +26,20 @@ type Inbound struct {
 // nil, mqueue.ErrInvalidName when ipcPath is not a valid queue name, and
 // os.ErrExist when the queue already exists.
 func NewInbound(ipcPath string, decode DecodeFunc) (*Inbound, error) {
+	return newInbound(ipcPath, decode, mqueue.NewReceiver)
+}
+
+// NewInboundWithCapacity is NewInbound for a queue holding at most capacity
+// frames. The returned error also matches mqueue.ErrInvalidCapacity when the
+// queue cannot hold capacity frames.
+func NewInboundWithCapacity(ipcPath string, capacity int, decode DecodeFunc) (*Inbound, error) {
+	return newInbound(ipcPath, decode, func(name string) (*mqueue.Receiver, error) {
+		return mqueue.NewReceiverWithCapacity(name, capacity)
+	})
+}
+
+// newInbound creates the queue with newReceiver once decode is known to be valid.
+func newInbound(ipcPath string, decode DecodeFunc, newReceiver func(string) (*mqueue.Receiver, error)) (*Inbound, error) {
 	if decode == nil {
 		return nil, ErrNilDecoder
 	}
@@ -35,7 +49,7 @@ func NewInbound(ipcPath string, decode DecodeFunc) (*Inbound, error) {
 		decode:  decode,
 	}
 
-	receiver, err := mqueue.NewReceiver(in.ipcPath)
+	receiver, err := newReceiver(in.ipcPath)
 	if err != nil {
 		return nil, err
 	}

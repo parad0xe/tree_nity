@@ -44,6 +44,8 @@ type appConfig struct {
 	cancelTimeout time.Duration
 	// heartbeatInterval is the time between two heartbeats of a subscriber.
 	heartbeatInterval time.Duration
+	// inboundCapacity is the number of frames the client queue holds.
+	inboundCapacity int
 }
 
 // clientIPCPath returns the inbound queue name of the client running as pid.
@@ -68,7 +70,7 @@ func newApplication(config appConfig) (*application, error) {
 	}
 	app.outbound = outbound
 
-	inbound, err := ipc.NewInbound(ipcPath, config.decoder)
+	inbound, err := ipc.NewInboundWithCapacity(ipcPath, config.inboundCapacity, config.decoder)
 	if err != nil {
 		return nil, errors.Join(err, outbound.Close())
 	}
