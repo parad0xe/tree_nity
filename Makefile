@@ -1,4 +1,6 @@
-.PHONY: all clean re test clean-queue
+.PHONY: all clean re test clean-queue run
+
+FISH_COUNT ?= 10
 
 SERVER_DIRPATH := server
 CLIENT_DIRPATH := client
@@ -17,6 +19,9 @@ server: $(GO_SERVER_SOURCES)
 client: $(GO_CLIENT_SOURCES)
 	@printf "rebuilt $@ using %s\n" "$(filter %.go,$?)"
 	@go build -o $@ ./src/client
+
+run: client server
+	@./scripts/run-aquarium.sh "$(FISH_COUNT)"
 
 clean:
 	rm -f server client
