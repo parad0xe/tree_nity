@@ -665,14 +665,43 @@ func TestSubscribeExecuteKeepsWaitingAfterRecvTimeout(t *testing.T) {
 	cmd := &subscribeCommand{topic: "orders", subscriber: "client0"}
 	env, server, stdout := newSubscribeEnv(t, newSubscriptionReply(t))
 	env.RecvTimeout = shortRecvTimeout
+	env.HeartbeatInterval = shortHeartbeatInterval
 	shutdown, requestShutdown := newShutdown()
 	env.Shutdown = shutdown
 
 	result := startExecute(cmd, env)
+	t.Cleanup(func() {
+		if !shutdown.IsRequested() {
+			requestShutdown()
+			waitExecute(t, result)
+		}
+	})
 	recvTestData(t, server)
-	time.Sleep(5 * shortRecvTimeout)
+	wantHeartbeat := newSubscriberData(t, env, protocol.ConsumerHeartbeat, protocol.NewConsumerHeartbeatPayload(string(cmd.subscriber)))
+	// A heartbeat confirms that the receive deadline expired.
+	if got := recvTestData(t, server); !reflect.DeepEqual(got, wantHeartbeat) {
+		t.Errorf("request after the receive deadline = %+v, want %+v", got, wantHeartbeat)
+	}
 	sendTestReplies(t, env, newDeliveryData(t, 0, "a", "1"))
-	recvTestData(t, server)
+	ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
+	defer cancel()
+	wantACK := newSubscriberData(t, env, protocol.Acknowledgement, protocol.NewAcknowledgementPayload(string(cmd.subscriber), 1))
+	for {
+		got, err := server.Recv(ctx)
+		if err != nil {
+			t.Fatalf("Recv() after a late delivery = %+v, %v, want %+v and nil", got, err, wantACK)
+		}
+		if got.Opcode() == protocol.ConsumerHeartbeat {
+			if !reflect.DeepEqual(got, wantHeartbeat) {
+				t.Errorf("heartbeat while waiting for the late delivery acknowledgement = %+v, want %+v", got, wantHeartbeat)
+			}
+			continue
+		}
+		if !reflect.DeepEqual(got, wantACK) {
+			t.Errorf("request after the late delivery = %+v, want %+v", got, wantACK)
+		}
+		break
+	}
 	requestShutdown()
 
 	if code, err := waitExecute(t, result); err != nil || code != exitcode.Success {
