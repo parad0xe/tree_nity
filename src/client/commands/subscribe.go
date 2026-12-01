@@ -130,6 +130,9 @@ func (cmd *subscribeCommand) Execute(ctx context.Context, env Env) (int, error) 
 				return disconnectCode, disconnectErr
 			}
 			err = errors.Join(err, disconnectErr)
+			if code == exitcode.Topic {
+				code = disconnectCode
+			}
 		}
 	}
 
