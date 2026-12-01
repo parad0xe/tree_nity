@@ -60,7 +60,51 @@ func readFile(t *testing.T, name string) string {
 	return string(data)
 }
 
+// setArgs sets os.Args to args until the test ends.
+func setArgs(t *testing.T, args ...string) {
+	t.Helper()
+	previous := os.Args
+	os.Args = args
+	t.Cleanup(func() {
+		os.Args = previous
+	})
+}
+
+func TestRunRejectsUnexpectedArguments(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+	}{
+		{name: "single argument", args: []string{"unexpected-argument"}},
+		{name: "multiple arguments", args: []string{"first", "second"}},
+		{name: "help option", args: []string{"--help"}},
+		{name: "empty argument", args: []string{""}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setArgs(t, append([]string{"server"}, tt.args...)...)
+			stderr := captureStderr(t)
+			stdoutName := captureStdout(t)
+
+			code := run(cancelledContext())
+
+			if code != exitcode.General {
+				t.Errorf("run() with arguments %q code = %d, want %d", tt.args, code, exitcode.General)
+			}
+			if got := readFile(t, stdoutName); got != "" {
+				t.Errorf("run() with arguments %q stdout = %q, want empty", tt.args, got)
+			}
+			stderr.waitFor(t, errUnexpectedArguments.Error())
+			ipcPath := serverIPCPath(os.Getpid())
+			if err := tryConnect(t, ipcPath); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("NewSender(%q) after run() with arguments %q error = %v, want %v", ipcPath, tt.args, err, os.ErrNotExist)
+			}
+		})
+	}
+}
+
 func TestRunPrintsIPCPath(t *testing.T) {
+	setArgs(t, "server")
 	stdoutName := captureStdout(t)
 
 	code := run(cancelledContext())
@@ -78,6 +122,7 @@ func TestRunPrintsIPCPath(t *testing.T) {
 }
 
 func TestRunFailsWhenStdoutFails(t *testing.T) {
+	setArgs(t, "server")
 	stderr := captureStderr(t)
 	breakStdout(t)
 
@@ -94,6 +139,7 @@ func TestRunFailsWhenStdoutFails(t *testing.T) {
 }
 
 func TestRunFailsWhenQueueExists(t *testing.T) {
+	setArgs(t, "server")
 	newTestApplication(t)
 	stderr := captureStderr(t)
 	stdoutName := captureStdout(t)
