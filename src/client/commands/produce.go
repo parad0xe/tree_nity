@@ -128,6 +128,9 @@ func (cmd *produceCommand) scanStdin(ctx context.Context, stdin io.ReadCloser, s
 	scanner.Split(cmd.splitMessage)
 
 	for scanner.Scan() {
+		if len(scanner.Bytes()) == 0 {
+			continue // an empty line carries no message
+		}
 		data := append([]byte(nil), scanner.Bytes()...)
 
 		select {
