@@ -18,11 +18,11 @@ func main() {
 }
 
 // run starts the server and prints its IPC identifier on stdout, then receives
-// frames until SIGINT, SIGTERM or the end of ctx. It returns exitcode.General
-// when the server cannot start or clean up, and exitcode.IPC when receiving
-// fails.
+// frames until SIGINT, SIGTERM, SIGPIPE or the end of ctx. It returns
+// exitcode.General when the server cannot start or clean up, and exitcode.IPC
+// when receiving fails.
 func run(ctx context.Context) (code int) {
-	sigCtx, sigCancel := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+	sigCtx, sigCancel := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM, syscall.SIGPIPE)
 	defer sigCancel()
 	shutdown := lifecycle.NewGracefulShutdown(sigCtx.Done())
 
