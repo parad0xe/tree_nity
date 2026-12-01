@@ -1968,6 +1968,8 @@ func TestRunShutdownWaitsForACKOrDeadline(t *testing.T) {
 			receiveServerReply(t, inbound, protocol.TopicSubscriptionReply)
 			receiveServerReply(t, inbound, protocol.MessageDelivery)
 			started := time.Now()
+			deadline := time.NewTimer(gracePeriod)
+			defer deadline.Stop()
 			close(requested)
 			receiveServerReply(t, inbound, protocol.ServerShutdown)
 			if app.readyToFinish() {
@@ -1989,15 +1991,15 @@ func TestRunShutdownWaitsForACKOrDeadline(t *testing.T) {
 				select {
 				case c.result = <-c.done:
 					c.returned = true
-				case <-time.After(gracePeriod + 2*shutdownPollInterval):
-					t.Fatalf("run() with an unacknowledged delivery did not stop within %v", gracePeriod+2*shutdownPollInterval)
+				case <-deadline.C:
+					t.Fatalf("run() with an unacknowledged delivery did not stop within %v", gracePeriod)
 				}
 			}
 			elapsed := time.Since(started)
-			if ack && elapsed >= gracePeriod {
-				t.Errorf("shutdown after ACK took %v, want less than %v", elapsed, gracePeriod)
-			} else if !ack && elapsed < gracePeriod {
-				t.Errorf("forced shutdown without ACK took %v, want at least %v", elapsed, gracePeriod)
+			if elapsed >= gracePeriod {
+				t.Errorf("shutdown with ack=%t took %v, want less than %v", ack, elapsed, gracePeriod)
+			} else if !ack && elapsed < gracePeriod-shutdownCleanupReserve {
+				t.Errorf("forced shutdown without ACK took %v, want at least %v", elapsed, gracePeriod-shutdownCleanupReserve)
 			}
 			if c.result.Code() != exitcode.Success || c.result.Err() != nil {
 				t.Errorf("run() with ack=%t = %d, %v, want %d and nil", ack, c.result.Code(), c.result.Err(), exitcode.Success)
@@ -2019,6 +2021,58 @@ func TestRunShutdownWaitsForACKOrDeadline(t *testing.T) {
 				t.Errorf("NewSender(consumer) after shutdown error = %v, want nil until client cleanup", err)
 			}
 		})
+	}
+}
+
+// TestRunShutdownWithFullQueue checks the total budget through server queue removal.
+func TestRunShutdownWithFullQueue(t *testing.T) {
+	app := newTestApplication(t)
+	requested := make(chan struct{})
+	c := startCall(t, t.Context(), "run()", func(ctx context.Context) (int, error) {
+		return app.run(ctx, lifecycle.NewGracefulShutdown(requested))
+	})
+	producer := newServerClientInbox(t)
+	inbound := shutdownClientInbox(t, "consumer")
+	sendCreateRequest(t, app, producer.IPCPath(), "events")
+	receiveServerReply(t, producer, protocol.CreateTopicReply)
+	sendShutdownRequest(t, app, producer.IPCPath(), protocol.ProduceMessage,
+		protocol.NewProduceMessagePayload("events", protocol.NewMessage([]byte("key"), []byte("value"))))
+	receiveServerReply(t, producer, protocol.ProduceMessageReply)
+	sendShutdownRequest(t, app, inbound.IPCPath(), protocol.TopicSubscription,
+		protocol.NewTopicSubscriptionPayload("subscriber", "events", "", nil))
+	receiveServerReply(t, inbound, protocol.TopicSubscriptionReply)
+	receiveServerReply(t, inbound, protocol.MessageDelivery)
+	fillServerClientInbox(t, inbound)
+
+	serverIPC := app.inbound.IPCPath()
+	started := time.Now()
+	deadline := time.NewTimer(gracePeriod)
+	defer deadline.Stop()
+	close(requested)
+	select {
+	case c.result = <-c.done:
+		c.returned = true
+	case <-deadline.C:
+		t.Fatalf("run() with a full queue and pending ACK did not stop within %v", gracePeriod)
+	}
+	if c.result.Code() != exitcode.Success || c.result.Err() != nil {
+		t.Errorf("run() with a full queue and pending ACK = %d, %v, want %d and nil", c.result.Code(), c.result.Err(), exitcode.Success)
+	}
+	if !app.readyToFinish() {
+		t.Error("readyToFinish() after shutdown with a full queue = false, want true")
+	}
+	if err := app.drop(); err != nil {
+		t.Errorf("drop() after shutdown with a full queue error = %v, want nil", err)
+	}
+	app.inbound = nil
+	if elapsed := time.Since(started); elapsed >= gracePeriod {
+		t.Errorf("shutdown and queue removal with a full queue took %v, want less than %v", elapsed, gracePeriod)
+	}
+	if err := tryConnect(t, serverIPC); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("NewSender(%q) after server shutdown error = %v, want %v", serverIPC, err, os.ErrNotExist)
+	}
+	if err := tryConnect(t, inbound.IPCPath()); err != nil {
+		t.Errorf("NewSender(consumer) after shutdown with a full queue error = %v, want nil until client cleanup", err)
 	}
 }
 
