@@ -85,9 +85,10 @@ func openMqueue(name string, flags int, attr *C.struct_mq_attr) (*queue, error) 
 	return q, nil
 }
 
-// createMqueue creates the queue name and opens it to receive frames.
-func createMqueue(name string) (*queue, error) {
-	attr := C.struct_mq_attr{mq_maxmsg: C.long(maxFrame), mq_msgsize: C.long(frameSize)}
+// createMqueue creates the queue name holding at most capacity frames and opens
+// it to receive frames.
+func createMqueue(name string, capacity int) (*queue, error) {
+	attr := C.struct_mq_attr{mq_maxmsg: C.long(capacity), mq_msgsize: C.long(frameSize)}
 	return openMqueue(name, C.O_RDONLY|C.O_CREAT|C.O_EXCL, &attr)
 }
 

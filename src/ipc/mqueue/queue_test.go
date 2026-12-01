@@ -29,7 +29,7 @@ func release(t *testing.T, q *queue) {
 
 func createReader(t *testing.T, name string) *queue {
 	t.Helper()
-	q, err := createMqueue(name)
+	q, err := createMqueue(name, maxFrame)
 	if err != nil {
 		t.Fatalf("Create(%q) error = %v, want nil", name, err)
 	}
@@ -49,7 +49,7 @@ func createWriter(t *testing.T, name string) *queue {
 
 func tryCreateReader(t *testing.T, name string) error {
 	t.Helper()
-	q, err := createMqueue(name)
+	q, err := createMqueue(name, maxFrame)
 	if err == nil {
 		t.Cleanup(func() { release(t, q) })
 	}

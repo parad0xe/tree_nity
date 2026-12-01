@@ -1,6 +1,9 @@
 package mqueue
 
-import "time"
+import (
+	"fmt"
+	"time"
+)
 
 // Receiver owns a POSIX message queue and receives the frames sent to it.
 type Receiver struct {
@@ -10,7 +13,18 @@ type Receiver struct {
 // NewReceiver creates the queue name and opens it to receive frames. The
 // returned error matches os.ErrExist when the queue already exists.
 func NewReceiver(name string) (*Receiver, error) {
-	q, err := createMqueue(name)
+	return NewReceiverWithCapacity(name, maxFrame)
+}
+
+// NewReceiverWithCapacity is NewReceiver for a queue holding at most capacity
+// frames. The returned error also matches ErrInvalidCapacity when capacity is
+// below 1 or above the default capacity.
+func NewReceiverWithCapacity(name string, capacity int) (*Receiver, error) {
+	if capacity < 1 || capacity > maxFrame {
+		return nil, fmt.Errorf("%w: %d, want 1 to %d", ErrInvalidCapacity, capacity, maxFrame)
+	}
+
+	q, err := createMqueue(name, capacity)
 	if err != nil {
 		return nil, err
 	}
