@@ -201,6 +201,40 @@ func TestNewApplicationOpensQueues(t *testing.T) {
 	}
 }
 
+func TestNewApplicationUsesInboundCapacity(t *testing.T) {
+	serverIPCPath := testServerIPCPath(os.Getpid())
+	newTestQueue(t, serverIPCPath)
+	config := testConfig(serverIPCPath)
+
+	app := newTestApplication(t, config)
+
+	ipcPath := app.inbound.IPCPath()
+	sender, err := mqueue.NewSender(ipcPath)
+	if err != nil {
+		t.Fatalf("NewSender(%q) error = %v, want nil", ipcPath, err)
+	}
+	t.Cleanup(func() {
+		if err := sender.Close(); err != nil {
+			t.Errorf("Close() error = %v, want nil", err)
+		}
+	})
+	sent := 0
+	for {
+		err := sender.TimedSend([]byte("frame"), time.Now())
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("TimedSend(%q) error = %v, want nil", "frame", err)
+		}
+		sent++
+	}
+
+	if sent != config.inboundCapacity {
+		t.Errorf("frames accepted by the client queue %q = %d, want %d", ipcPath, sent, config.inboundCapacity)
+	}
+}
+
 func TestNewApplicationRejectsMissingServer(t *testing.T) {
 	serverIPCPath := testServerIPCPath(os.Getpid())
 
