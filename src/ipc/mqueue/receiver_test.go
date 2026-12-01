@@ -43,6 +43,38 @@ func TestNewReceiverRejectsExistingQueue(t *testing.T) {
 	}
 }
 
+func TestNewReceiverWithCapacitySetsFrameCount(t *testing.T) {
+	const capacity = 4
+	name := queueName(t)
+	r, err := NewReceiverWithCapacity(name, capacity)
+	if err != nil {
+		t.Fatalf("NewReceiverWithCapacity(%q, %d) error = %v, want nil", name, capacity, err)
+	}
+	t.Cleanup(func() {
+		if err := r.Drop(); err != nil {
+			t.Errorf("Drop() error = %v, want nil", err)
+		}
+	})
+
+	if sender := newSender(t, name); sender.queue.maxFrame != capacity {
+		t.Errorf("NewSender(%q) maxFrame = %d, want %d", name, sender.queue.maxFrame, capacity)
+	}
+}
+
+func TestNewReceiverWithCapacityRejectsZero(t *testing.T) {
+	name := queueName(t)
+	if _, err := NewReceiverWithCapacity(name, 0); !errors.Is(err, ErrInvalidCapacity) {
+		t.Errorf("NewReceiverWithCapacity(%q, 0) error = %v, want %v", name, err, ErrInvalidCapacity)
+	}
+}
+
+func TestNewReceiverWithCapacityRejectsAboveDefault(t *testing.T) {
+	name := queueName(t)
+	if _, err := NewReceiverWithCapacity(name, maxFrame+1); !errors.Is(err, ErrInvalidCapacity) {
+		t.Errorf("NewReceiverWithCapacity(%q, %d) error = %v, want %v", name, maxFrame+1, err, ErrInvalidCapacity)
+	}
+}
+
 func TestReceiverDropRemovesQueue(t *testing.T) {
 	name := queueName(t)
 	r, err := NewReceiver(name)
