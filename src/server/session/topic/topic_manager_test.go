@@ -2216,6 +2216,91 @@ func TestManagerProduceMessagePropagatesQueueErrors(t *testing.T) {
 	}
 }
 
+// TestManagerCreateTopicRejectsRequestedShutdown checks admission before BeginShutdown.
+func TestManagerCreateTopicRejectsRequestedShutdown(t *testing.T) {
+	tests := []struct {
+		name       string
+		topic      string
+		registered bool
+	}{
+		{name: "existing topic", topic: "events", registered: true},
+		{name: "missing topic", topic: "missing", registered: true},
+		{name: "invalid topic", topic: "bad/topic", registered: true},
+		{name: "empty registry", topic: "events"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			manager := NewManager()
+			var original *Topic
+			var wantCount uint64
+			if tt.registered {
+				original, _, _ = subscriptionTarget(t, manager, "events")
+				wantCount = 1
+			}
+			ctx := topicManagerContext(t)
+			inbound := newTopicManagerInbox(t)
+			metadata := *protocol.NewClientMetadata(inbound.IPCPath())
+			payload := *protocol.NewCreateTopicPayload(tt.topic)
+			requested := make(chan struct{})
+			shutdown := lifecycle.NewGracefulShutdown(requested)
+			close(requested)
+
+			if err := manager.CreateTopic(ctx, ctx, shutdown, metadata, payload); err != nil {
+				t.Errorf("CreateTopic(%q) after shutdown request error = %v, want nil after rejection", tt.topic, err)
+				return
+			}
+			data := receiveTopicManagerReply(t, ctx, inbound, protocol.ServerShutdown)
+			if _, ok := data.Payload().(*protocol.ServerShutdownPayload); !ok {
+				t.Errorf("CreateTopic(%q) after shutdown request payload = %T, want *protocol.ServerShutdownPayload", tt.topic, data.Payload())
+			}
+			if got := manager.topicMap.Len(); got != wantCount {
+				t.Errorf("topic count after CreateTopic(%q) during shutdown = %d, want %d", tt.topic, got, wantCount)
+			}
+			if tt.registered {
+				if stored, exists := manager.topicMap.Get("events"); !exists || stored != original {
+					t.Errorf("Get(events) after CreateTopic(%q) during shutdown = %p, exists %t, want %p and true", tt.topic, stored, exists, original)
+				}
+			}
+		})
+	}
+}
+
+// TestManagerCreateTopicFinishesAfterAdmission checks confirmation during shutdown.
+func TestManagerCreateTopicFinishesAfterAdmission(t *testing.T) {
+	manager := NewManager()
+	ctx := topicManagerContext(t)
+	inbound := newTopicManagerInbox(t)
+	metadata := *protocol.NewClientMetadata(inbound.IPCPath())
+	requested := make(chan struct{})
+	shutdown := lifecycle.NewGracefulShutdown(requested)
+	replyCtx := subscriptionReplyContext{
+		Context: ctx,
+		onCheck: sync.OnceFunc(func() {
+			if target, exists := manager.topicMap.Get("events"); !exists || target == nil {
+				t.Errorf("Get(events) before shutdown = %p, exists %t, want a registered topic and true", target, exists)
+			}
+			close(requested)
+		}),
+	}
+	if err := manager.CreateTopic(replyCtx, ctx, shutdown, metadata, *protocol.NewCreateTopicPayload("events")); err != nil {
+		t.Errorf("CreateTopic(events) admitted before shutdown error = %v, want nil after confirmation", err)
+		return
+	}
+	data := receiveTopicManagerReply(t, ctx, inbound, protocol.CreateTopicReply)
+	if _, ok := data.Payload().(*protocol.CreateTopicReplyPayload); !ok {
+		t.Errorf("CreateTopic(events) admitted before shutdown payload = %T, want *protocol.CreateTopicReplyPayload", data.Payload())
+	}
+	if !shutdown.IsRequested() {
+		t.Error("shutdown during admitted creation was not requested, want requested")
+	}
+	if got := manager.topicMap.Len(); got != 1 {
+		t.Errorf("topic count after admitted creation during shutdown = %d, want 1", got)
+	}
+	if err := manager.Wait(); err != nil {
+		t.Errorf("Wait() after admitted creation during shutdown error = %v, want nil", err)
+	}
+}
+
 // TestManagerCreateTopics checks registration and confirmation for increasing topic counts.
 func TestManagerCreateTopics(t *testing.T) {
 	tests := []struct {
