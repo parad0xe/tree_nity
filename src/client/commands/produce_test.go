@@ -194,6 +194,11 @@ func TestProduceExecuteSendsTextMessages(t *testing.T) {
 		{name: "no final line feed", stdin: "a:1\nb:2", want: []testMessage{{key: "a", value: "1"}, {key: "b", value: "2"}}},
 		{name: "final carriage return", stdin: "a:1\nb:2\r", want: []testMessage{{key: "a", value: "1"}, {key: "b", value: "2"}}},
 		{name: "separator in value", stdin: "a:1:2\n", want: []testMessage{{key: "a", value: "1:2"}}},
+		{name: "empty line in the middle", stdin: "a:1\n\nb:2\n", want: []testMessage{{key: "a", value: "1"}, {key: "b", value: "2"}}},
+		{name: "empty line at the end", stdin: "a:1\n\n", want: []testMessage{{key: "a", value: "1"}}},
+		{name: "consecutive empty lines", stdin: "a:1\n\n\n\nb:2\n", want: []testMessage{{key: "a", value: "1"}, {key: "b", value: "2"}}},
+		{name: "empty line with carriage return", stdin: "a:1\r\n\r\nb:2\r\n", want: []testMessage{{key: "a", value: "1"}, {key: "b", value: "2"}}},
+		{name: "empty value", stdin: "k:\n", want: []testMessage{{key: "k", value: ""}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -237,6 +242,23 @@ func TestProduceExecuteSendsRawRecords(t *testing.T) {
 	}
 }
 
+func TestProduceExecuteSendsRawRecordWithEmptyValue(t *testing.T) {
+	cmd := &produceCommand{topic: "orders", raw: true}
+	key := []byte("k")
+	stdin := rawRecord(key, nil)
+	env, server := newProduceEnv(t, io.NopCloser(bytes.NewReader(stdin)), newCheckTopicReply(t), newProduceMessageReplies(t, 1)...)
+
+	if code, err := cmd.Execute(context.Background(), env); err != nil || code != exitcode.Success {
+		t.Fatalf("Execute() with raw stdin %q = %d, %v, want %d, nil", stdin, code, err, exitcode.Success)
+	}
+
+	recvTestData(t, server)
+	want := newProduceMessageData(t, env, cmd.topic, key, nil)
+	if got := recvTestData(t, server); !reflect.DeepEqual(got, want) {
+		t.Errorf("message of Execute() with raw stdin %q = %+v, want %+v", stdin, got, want)
+	}
+}
+
 func TestProduceExecuteRejectsInvalidText(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -245,7 +267,6 @@ func TestProduceExecuteRejectsInvalidText(t *testing.T) {
 	}{
 		{name: "no separator", stdin: "abc\n", wantErr: errInvalidLine},
 		{name: "empty key", stdin: ":v\n", wantErr: errEmptyKey},
-		{name: "empty value", stdin: "k:\n", wantErr: errEmptyValue},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -270,7 +291,6 @@ func TestProduceExecuteRejectsInvalidRecords(t *testing.T) {
 	}{
 		{name: "incomplete record", stdin: record[:len(record)-1], wantErr: errIncompleteRecord},
 		{name: "empty key", stdin: rawRecord(nil, []byte("v")), wantErr: errEmptyKey},
-		{name: "empty value", stdin: rawRecord([]byte("k"), nil), wantErr: errEmptyValue},
 		{name: "too large", stdin: rawRecord([]byte("k"), make([]byte, protocol.MessageSize)), wantErr: protocol.ErrMessageTooLarge},
 	}
 	for _, tt := range tests {

@@ -31,6 +31,4 @@ var (
 	errIncompleteRecord = errors.New("incomplete record")
 	// errEmptyKey reports a message without a key.
 	errEmptyKey = errors.New("empty key")
-	// errEmptyValue reports a message without a value.
-	errEmptyValue = errors.New("empty value")
 )

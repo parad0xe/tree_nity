@@ -128,6 +128,9 @@ func (cmd *produceCommand) scanStdin(ctx context.Context, stdin io.ReadCloser, s
 	scanner.Split(cmd.splitMessage)
 
 	for scanner.Scan() {
+		if len(scanner.Bytes()) == 0 {
+			continue // an empty line carries no message
+		}
 		data := append([]byte(nil), scanner.Bytes()...)
 
 		select {
@@ -191,9 +194,6 @@ func (cmd *produceCommand) splitMessage(data []byte, atEOF bool) (advance int, t
 			}
 			return 0, nil, err
 		}
-		if len(value) == 0 {
-			return 0, nil, errEmptyValue
-		}
 
 		recordSize := 4 + len(key) + 4 + len(value)
 		return recordSize, data[:recordSize], nil
@@ -233,9 +233,6 @@ func (cmd *produceCommand) parseMessage(data []byte) ([]byte, []byte, error) {
 	}
 	if len(values[0]) == 0 {
 		return nil, nil, errEmptyKey
-	}
-	if len(values[1]) == 0 {
-		return nil, nil, errEmptyValue
 	}
 	return []byte(values[0]), []byte(values[1]), nil
 }
