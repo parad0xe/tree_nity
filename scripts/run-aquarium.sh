@@ -2,11 +2,18 @@
 
 INIT_FISH_COUNT="${1:-10}"
 
+MAX_FISH_COUNT=30
+
 if [[ ! "$INIT_FISH_COUNT" =~ ^[0-9]+$ ]]; then
 	echo "Fish count must be a number" >&2
 	exit 1
 fi
 INIT_FISH_COUNT=$((10#$INIT_FISH_COUNT))
+
+if [ "$INIT_FISH_COUNT" -gt "$MAX_FISH_COUNT" ]; then
+    echo "INIT_FISH_COUNT ($INIT_FISH_COUNT) exceeded $MAX_FISH_COUNT"
+    exit 1
+fi
 
 for bin in ./server ./client ./aquarium ./fish; do
 	if [ ! -x "$bin" ]; then
